@@ -5,7 +5,7 @@ It slices variations of your project with the slicer already on the computer,
 measures each one, and lets you save the best as a new project. The original file
 is never changed and nothing is sent to the printer.
 
-Version 0.4.0. None of its suggestions has been printed successfully yet, so look each one
+Version 0.6.0. None of its suggestions has been printed successfully yet, so look each one
 over in Orca's preview and watch the first layers. See [backlog.md](backlog.md) for what is
 open and [docs/design.md](docs/design.md) for how it works.
 
@@ -13,17 +13,22 @@ open and [docs/design.md](docs/design.md) for how it works.
 
 1. Save your project in Orca (`.3mf`).
 2. Run `orca-optimizer.exe` and drop the project on the window.
-3. Tick the plates to include and press **Find faster settings**.
-4. Click an option to compare it with your current settings. Drag a picture to turn
-   both, Ctrl + wheel to zoom. Pink is support interface: expect marks there.
-5. Options marked **may come loose** or **over air** have a known problem. Read the note
-   under the pictures first.
-6. **Save as new project** keeps the settings and the rotation shown, or **Slice to
+3. Tick the plates to include and press **Try rotations**.
+4. Scroll through **Rotations tried** and click one. It appears next to your current settings
+   in the preview, which stays in place while you scroll. Drag a picture to turn both, Ctrl +
+   wheel to zoom. Pink is support interface: expect marks there.
+5. Press **Make options for this rotation**. The app then looks for Careful, Balanced and
+   Aggressive settings for that plate, standing that way. The rotation is marked **(has
+   options)** and they are kept with the run. **As placed now** works too, if you don't want
+   to turn anything.
+6. Click an option to compare it. Those marked **may come loose** or **over air** have a known
+   problem, so read the note above the buttons first.
+7. **Save as new project** keeps the settings and the rotation shown, or **Slice to
    G-code** writes printable files. Check either in Orca's preview before printing.
 
-All plates in a project share one set of settings, so options are chosen for the
-ticked plates together. To tune one plate by itself, tick only that plate. Rotation is
-decided for each plate separately.
+Options are made for one plate at a time. Settings in an Orca project apply to every plate, so
+from a project saved with an option, print only the plate it was made for. For several plates,
+make options for each and use **Slice to G-code**.
 
 ## Parts printed over air
 
@@ -45,10 +50,17 @@ the sliced file, so it cannot tell how well your printer cools or bridges.
 
 ## Which way up, and how firmly it stands
 
-The app tries every part in 15 degree steps around X and Y, and on every flat face it can
-stand on. It scores a few hundred directions from the shape alone, then slices the 8 most
-promising ones and the rotation Orca suggests. With several parts on a plate, it also combines
-the best way up of each. Parts are turned around Z only to take up less room.
+The app turns every part around X and Y in steps of 90, 45, 30 and 15 degrees, and tries every
+flat side it can stand on. It scores these directions from the shape alone, then slices the 5
+most promising of each step size, 5 flat sides, and the rotation Orca suggests. With several
+parts on a plate, it also combines the best way up of each. The best rotations are then sliced
+again at 5 more angles around Z.
+
+**Rotations tried** shows a picture of each one, with its time and hold. Click one to compare it
+with your current settings. They all have full support, so an option with the same rotation can be
+much faster. The angles are what to enter in Orca: first X, then Y, then Z. These
+are for comparing. Some are bad ideas, such as anything that may come loose, so read the
+warnings before you save one.
 
 **Hold** says how firmly the least well held part on a plate stands. It grows with the area
 and width of the part's own foot, falls with its height, and counts support contact for very
@@ -57,7 +69,7 @@ one where the part itself touches the bed is preferred.
 
 - **1 or more**: sturdy.
 - **Below 1**: marked "may come loose".
-- **Below 0.5**: only offered when nothing better was found. A 55 mm helmet on a 3 x 10 mm
+- **Below 0.5**: only offered if you pick a rotation that can't do better. A 55 mm helmet on a 3 x 10 mm
   foot scored 0.25, and that print failed.
 
 The scale is an estimate based on that one failed print. It knows nothing about a dirty bed,
@@ -66,14 +78,14 @@ resting almost only on supports, without a warning, so check the first layer in 
 
 ## Swaps against stability
 
-Each option strikes its own balance, for each plate separately:
+Each option strikes its own balance, in the rotation you picked:
 
 - **Careful** wants every part sturdy, and keeps the support filament.
-- **Balanced** wants every part sturdy too, but drops the support filament on plates where
-  that clearly saves time, material and swaps.
-- **Aggressive** accepts a less firm position, down to a hold of 0.5, if it is much faster.
+- **Balanced** wants every part sturdy too, but drops the support filament where that clearly
+  saves time, material and swaps.
+- **Aggressive** accepts less support, down to a hold of 0.5, if it is much faster.
 
-If no way to print a plate reaches that, the best one found is used and the warning stays.
+If the rotation can't reach that, the best way found is used and the warning stays.
 
 Without support filament, supports use the part's own filament with a 0.2 mm gap. They are
 harder to remove and leave rougher undersides.
@@ -82,9 +94,9 @@ harder to remove and leave rougher undersides.
 
 Finished runs are kept with their pictures and a copy of the project, so any option can
 be saved or sliced again later. They are in `%LOCALAPPDATA%\OrcaOptimizer\runs`, about
-7 MB per plate, and can be deleted from the **Past runs** tab.
+20 to 40 MB per plate, and can be deleted from the **Past runs** tab.
 
-Runs made before version 0.4 were not checked for how firmly parts stand, and before 0.3 not
+Runs made before version 0.6 show the options that were made for all plates together. Those before 0.5 do not show the rotations tried. Those before 0.4 were not checked for how firmly parts stand, and before 0.3 not
 for parts printed over air. To check one, open it and choose **Test again** under **Plates**.
 
 ## Check scripts
@@ -116,13 +128,15 @@ The app is then in `target/release`. Copy it to this folder to replace the old o
 ## Command line
 
     orca-optimizer --cli project.3mf [--plates 1,3] [--jobs N] [--orca PATH]
-                   [--export balanced --to FOLDER]
+                   [--rotation best|now|ID] [--export balanced --to FOLDER]
+
+Without `--rotation` it only tries the rotations and lists them with their IDs.
 
 ## What is in this folder
 
 | Path | Contents |
 | --- | --- |
-| `orca-optimizer.exe` | The app |
+| `orca-optimizer.exe` | The app. Not on GitHub: [build it](#build-it) |
 | `src/` | Its source |
 | `scripts/` | The Python checks for Orca |
 | `prints/` | G-code ready to try: plates 1, 2 and 4 of `200头` in Balanced |

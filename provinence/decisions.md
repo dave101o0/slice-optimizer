@@ -15,7 +15,7 @@ The rows for 2026-12-25 were written at the end of that day, from the conversati
 | D7 | 2026-12-25 | The project and the scripts live in `G:\claude\slice-optimizer` | User request | User | Active |
 | D8 | 2026-12-25 | Check for plastic printed over air. Careful must have none | Careful had been called low risk without a check | User | Active |
 | D9 | 2026-12-25 | Use Orca's auto-orient for rotation | It was built in | Agent | Replaced by D10 |
-| D10 | 2026-12-25 | Search every 15° and every flat face, and slice the best 8 | Orca's rotation led to a failed print. The user asked for a search in steps | User | Active |
+| D10 | 2026-12-25 | Search every 15° and every flat face, and slice the best 8 | Orca's rotation led to a failed print. The user asked for a search in steps | User | Replaced by D21 |
 | D11 | 2026-12-25 | Measure how firmly parts stand. 1.0 is sturdy, 0.5 is the least offered | The failed print scored 0.25. The scale is the agent's estimate | Agent | Active |
 | D12 | 2026-12-25 | Weigh swaps against stability, for each plate | User request | User | Active |
 | D13 | 2026-12-25 | Balanced must be sturdy too, and saves time by dropping support filament where it pays | Otherwise it kept the helmet on the foot that failed | Agent | Active |
@@ -26,3 +26,11 @@ The rows for 2026-12-25 were written at the end of that day, from the conversati
 | D18 | 2026-12-25 | Ignore every `settings.local.json` | It holds a private key | User | Active |
 | D19 | 2026-12-25 | Commit with the GitHub no-reply address | The repository is public, so a real address would be too | Agent | Active |
 | D20 | 2026-12-25 | Leave `samples/failed-plate1.zip` off GitHub until the user decides | It contains Creality's model (CC BY-NC), and publishing is hard to undo | Agent | Active |
+| D21 | 2026-12-25 | Slice the 5 best rotations for each step size (90°, 45°, 30°, 15°), and 5 flat sides | User request. One list of 8 left out plain positions, such as the helmet on its back | User | Active |
+| D22 | 2026-12-25 | Turn only the sturdiest and the quickest rotation around Z, at 5 angles | The user asked for all 3 axes. Z doesn't change what needs support, so doing it for every rotation would cost much time for nothing | Agent | Active |
+| D23 | 2026-12-25 | Keep and show every rotation tried, also bad ones. They can be saved, with their warnings, but never with a collision | The user wants to see the simulations. They are for comparing, not suggestions | Agent | Active |
+| D24 | 2026-12-25 | Make Careful, Balanced and Aggressive only for a rotation the user picks | User request. It replaces the app choosing the rotation for each option | User | Active |
+| D25 | 2026-12-25 | Clicking a rotation only previews it. A button makes its options | It takes minutes of slicing, and browsing the gallery is done by clicking | Agent | Active |
+| D26 | 2026-12-25 | Make options for one plate at a time, and test every setting in the picked rotation | Rotations are picked per plate, and what helps depends on how the part stands. The cost: no single project with the best of all plates | Agent | Active |
+| D27 | 2026-12-25 | Pin the preview together with the options, warnings and buttons, and leave the pictures off the option cards | The user wants to see the preview from anywhere in the list. Options above the list would be out of sight | Agent | Active |
+| D28 | 2026-12-26 | Keep every `.exe` off GitHub, and ignore them all in Git | User request. They can be built from the source | User | Active |

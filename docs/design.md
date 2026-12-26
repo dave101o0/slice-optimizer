@@ -13,16 +13,23 @@ been sliced.
 flowchart TD
     P[Project .3mf] --> B[Slice the current settings 3 times]
     B --> R[Score every way up from the mesh]
-    R --> S[Slice the 8 best and Orca's own]
+    R --> S[Slice the 5 best of each step size, 5 flat sides and Orca's own]
     S --> M[Combine each part's best way up, slice again]
-    M --> L[Slice every setting on its own]
+    M --> Z[Turn the best ones around Z, slice again]
+    Z --> U{User picks a rotation}
+    U --> L[In that rotation, slice every setting on its own]
     L --> C[Combine settings: Careful, Balanced, Aggressive]
     C --> F[Add support where something droops or is loose]
     F --> O[Try without support filament where it causes swaps]
-    O --> E[Best way for each plate and option]
+    O --> E[Best way for each option]
 ```
 
-All of this is `optimise` in `src/engine.rs`. The current settings are sliced three times because tree supports come out
+This is two steps in `src/engine.rs`. `try_plates` does everything up to the user's pick, for all plates. `make_options`
+does the rest, for one plate in one rotation, only when asked. Before 0.6 one run did it all: it chose the rotation
+itself and tested every setting on the plate as it stood in the project. Now settings are tested in the rotation they
+are for, because what helps in one can be useless in another.
+
+The current settings are sliced three times because tree supports come out
 a little different each time. Gains smaller than that spread are ignored.
 
 ## Modules
@@ -30,7 +37,7 @@ a little different each time. Gains smaller than that spread are ignored.
 | File | Job |
 |---|---|
 | `project.rs` | Reads a `.3mf`, writes copies with other settings, per-part settings or rotations |
-| `orient.rs` | Scores ways up from the mesh, and turns one into a placement |
+| `orient.rs` | Scores ways up from the mesh, and turns one into a placement with its X, Y and Z angles |
 | `gcode.rs` | Reads G-code once: time, material, swaps, collisions. Feeds the next three |
 | `air.rs` | Finds plastic printed over air |
 | `hold.rs` | Estimates how firmly each part stands |
@@ -59,7 +66,7 @@ to 30% more in Aggressive.
 | Hold | 1.0 is sturdy, 0.5 is the least offered | The print that failed scored 0.25 |
 
 For most checks, an option passes if it's no worse than the current settings. Hold is stricter: being as bad as now is
-only accepted when no better way was found. The looser rule was tried first, and Balanced kept the setup that had failed.
+only accepted when the picked rotation has no better way. The looser rule was tried first, and Balanced kept the setup that had failed.
 
 ## Hold
 
@@ -88,33 +95,68 @@ Plate 1 of the test project, a 55 mm tall helmet, full support unless noted:
 | On its side | 4h00m | 282 | 113 mm² | 2.9 |
 | As designed | 4h21m | 294 | 9 mm² | 1.5 |
 
+Version 0.5.0 sliced 36 rotations of this plate, all with full support. The same way up can differ a little from the
+table above, because the runs used different settings. The plain 90° turns, where the helmet as designed took 4h27m:
+
+| Way up | Angles in Orca | Time | Swaps | Hold |
+|---|---|---|---|---|
+| Upside down | X 180° | 3h36m | 240 | 1.04 |
+| On one side | Y 270° | 4h43m | 302 | 2.70 |
+| On the other side | Y 90° | 4h39m | 322 | 2.57 |
+| **On its back** | X 270° | 5h37m | 504 | 0.22 |
+| On its face | X 90° | 6h10m | 520 | 0.57 |
+| *Best sturdy one, for comparison* | X 181° Y 78° Z 30° | 4h17m | 288 | 3.61 |
+
+On its back the helmet is 67 mm tall and rests on the ridge at the back of the head. That makes the most layers, so the
+most swaps, and holds no better than the print that failed. Turning the best two around Z changed the time by 4 minutes
+at most.
+
 ## Which way up
 
-Orca's auto-orient gives one answer and doesn't say how well the part will stand. The app scores about 400 directions
-from the mesh in under half a second: every 15° around X and Y, and every flat face of 10 mm² or more. The flat faces
-matter. Tilting the helmet 8° off one cut its foot from 88 to 3 mm², so a grid alone would miss it.
+Orca's auto-orient gives one answer and doesn't say how well the part will stand. The app scores several hundred
+directions from the mesh in about half a second: around X and Y in steps of 90°, 45°, 30° and 15° (`STEPS`), and every
+flat face of 10 mm² or more. The flat faces matter. Tilting the helmet 8° off one cut its foot from 88 to 3 mm², so a
+grid alone would miss it.
 
-Eight go on to be sliced, chosen in turn for being quick, quick while sturdy, and as firm as possible. Turning around Z
-barely changed time or hold, so it is only used to make a turned part take less room.
+From each step size, and from the flat sides, 5 go on to be sliced (`PER_SOURCE`). They are chosen in turn for being
+quick, quick while sturdy, and as firm as possible. Before 0.5 one list was made of everything and 8 were sliced. The
+plain positions, such as the helmet on its back, ranked too low to be sliced and nothing showed that they had been
+considered. Now every 90° turn is sliced, unless it is the same as a flat side.
+
+X and Y already cover every way up. Z doesn't change what needs support, so only the best rotations are turned around Z:
+5 more angles, 30° to 150°. Before that, Z is set to take the least room.
+
+**Everything sliced is kept** as a `Trial`, with its preview, and shown under **Rotations tried**. A trial is an ordinary
+choice for one plate, so it can be compared, saved and sliced. Unlike an option, it may be shaky or print over air. The
+window says so and shows its warnings, and one with a collision can't be saved.
+
+Trials are sliced with full support, so that a rotation can't look good because it droops. That makes some look slow:
+plate 4's best rotation takes 47 minutes as a trial, and 27 in the options, where it doesn't need that support.
+
+**The preview is pinned.** The pictures, options, warnings and buttons stay in place, and only the rotations and the table
+scroll. The option cards have no picture of their own, to leave room.
 
 Parts on one plate rarely all stand well in the same attempt. `mix` takes each part's own best result and slices that
 combination too. It needs different part names, because Orca reports parts by name.
 
-Two rotations are kept for each plate: the sturdiest good one, and the quickest for Aggressive.
+Two rotations are marked for each plate: the best sturdy one, which is selected first, and the quickest. The user decides.
+A rotation with a new problem, such as a collision or a part off the bed, can't be picked for options. One that may come
+loose can, and its options keep the warning.
 
 ## The options
 
 | | Careful | Balanced | Aggressive | Rotate only |
 |---|---|---|---|---|
 | Settings it may change | Low risk | Low and medium | All | None |
-| Every part sturdy | Yes | Yes | Down to 0.5 | Yes |
+| Wants every part sturdy | Yes | Yes | Down to 0.5 | Yes |
 | Fixes what already prints over air | Yes | No | No | No |
-| May drop support filament on a plate | No | If it gains about 10% | If it gains about 10% | No |
+| May drop support filament | No | If it gains about 10% | If it gains about 10% | No |
 
-These are goals: if no way to print a plate reaches them, the best one found is offered with its warning.
+These are goals: if the picked rotation can't reach them, the best way found is offered with its warning.
 
-Most settings apply to the whole project. Rotation, extra support and dropping support filament are decided for each
-plate, and saved on the parts. That only works if the plate shares no parts with another.
+Options are kept in the run as `Options`, for one plate and one rotation. Most settings apply to the whole project, so a
+project saved from an option is only right for its own plate, and the window says so. Rotation, extra support and
+dropping support filament are saved on the parts. That only works if the plate shares no parts with another.
 
 Support gets fuller in two steps: *Support critical regions only* off, then *Remove small overhangs* off too. Without
 support filament, supports use the part's own filament with a 0.2 mm gap. Then a plate needs no swaps and no prime
@@ -122,7 +164,8 @@ tower, but supports are harder to remove and undersides are rougher.
 
 ## Results on the test project
 
-`200头.3mf`, all four plates, version 0.4.0, about 7 minutes of slicing:
+`200头.3mf`, all four plates, version 0.4.0, about 7 minutes of slicing. These options were still made for all plates
+together:
 
 | | Time | Swaps | Over air | Lowest hold |
 |---|---|---|---|---|
@@ -135,6 +178,23 @@ tower, but supports are harder to remove and undersides are rougher.
 Plate 1 in Balanced lies on its side without support filament: 2h29m and no swaps, against 4h30m and 276 now, with a hold
 of 3.1. The exported plates passed the collision check. None of this has been printed.
 
+Version 0.5.0 slices about 35 rotations for each plate instead of 10, and takes about 12 minutes for all four. Balanced
+came out the same: 7h52m, 457 swaps and a lowest hold of 1.5. So on this project the wider search confirms the earlier
+choice rather than beating it.
+
+Version 0.6.0 makes options for one plate in one rotation. On the best sturdy rotation of two plates:
+
+| | Now | Rotate only | Careful | Balanced | Aggressive |
+|---|---|---|---|---|---|
+| Plate 1, time | 4h30m | 4h20m | 4h02m | 2h23m | 1h45m |
+| Plate 1, swaps | 276 | 288 | 288 | 0 | 0 |
+| Plate 1, hold | 1.4 | 3.3 | 3.3 | 3.9 | 2.4 |
+| Plate 4, time | 29m | 27m | 27m | 21m | 17m |
+| Plate 4, swaps | 12 | 8 | 8 | 0 | 0 |
+| Plate 4, hold | 5.3 | 5.3 | 5.3 | 5.3 | 3.1 |
+
+For plate 1 the rotations took about 3 minutes, and its options a little over 1 more.
+
 ## Things to know about Orca
 
 - The command line refuses projects with post-processing scripts, so copies for slicing leave them out.
@@ -145,4 +205,5 @@ of 3.1. The exported plates passed the collision check. None of this has been pr
 ## Past runs
 
 Each run is a folder in `%LOCALAPPDATA%\OrcaOptimizer\runs` with a copy of the project, `run.json`, and a preview for
-every result. Runs from older versions still open and say what they weren't checked for.
+every result, including every rotation tried. Options made later are added to the same run. If that is stopped or fails,
+its previews are removed and the run stays as it was. Runs from older versions still open and say what they weren't checked for.

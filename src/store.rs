@@ -61,6 +61,16 @@ pub fn preview_path(folder: &Path, key: &str) -> PathBuf {
     folder.join(format!("{key}.preview"))
 }
 
+/// Removes the previews whose names start like this, left behind by work that did not finish.
+pub fn remove_previews(folder: &Path, start: &str) {
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.starts_with(start) && name.ends_with(".preview") {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 pub fn load_preview(folder: &Path, key: &str) -> Option<Preview> {
     Preview::load(&preview_path(folder, key))
 }

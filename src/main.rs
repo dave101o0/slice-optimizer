@@ -12,7 +12,7 @@ mod store;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 use engine::Event;
@@ -20,7 +20,9 @@ use engine::Event;
 /// Orca Optimizer.  With no options it opens the window.
 ///   orca-optimizer [project.3mf] [--start]
 ///   orca-optimizer --cli project.3mf [--plates 1,3] [--jobs N] [--orca PATH]
-///                  [--export balanced --to FOLDER]
+///                  [--rotation best|now|ID] [--export balanced --to FOLDER]
+/// Options are made for `--rotation`: the best one tried on each plate, the plates as they are,
+/// or a rotation from the list.
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -31,7 +33,7 @@ fn main() -> eframe::Result {
         let plates = value("--plates").map(|p| p.split(',').filter_map(|n| n.trim().parse().ok()).collect());
         let jobs = value("--jobs").and_then(|n| n.parse().ok()).unwrap_or_else(engine::default_threads);
         let export = value("--export").zip(value("--to").map(PathBuf::from));
-        if let Err(error) = cli(file, plates, orca, jobs, export) {
+        if let Err(error) = cli(file, plates, orca, jobs, value("--rotation"), export) {
             println!("Error: {error}");
             std::process::exit(1);
         }
@@ -54,7 +56,7 @@ fn main() -> eframe::Result {
 
 fn cli(
     file: Option<PathBuf>, plates: Option<Vec<u32>>, orca: Option<PathBuf>, jobs: usize,
-    export: Option<(String, PathBuf)>,
+    rotation: Option<String>, export: Option<(String, PathBuf)>,
 ) -> Result<(), String> {
     let file = file.ok_or("give a .3mf project")?;
     let project = project::Project::load(&file)?;
@@ -63,18 +65,14 @@ fn cli(
     let stop = || Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
     engine::start(file, plates, orca.clone(), jobs, stop(), tx);
-    let mut run = None;
-    for event in rx {
-        match event {
-            Event::Update(r) => run = Some(*r),
-            Event::Progress { .. } => {}
-            Event::Finished(result) => {
-                println!("{}", result?);
-                break;
-            }
-        }
+    let (run, message) = wait(rx)?;
+    println!("{message}");
+    let mut run = run.ok_or("nothing was measured")?;
+    for (plate, rotation) in picks(&run.info.report, rotation.as_deref())? {
+        let (tx, rx) = channel();
+        engine::options(run.clone(), plate, rotation, orca.clone(), jobs, stop(), tx);
+        run = wait(rx)?.0.unwrap_or(run);
     }
-    let run = run.ok_or("nothing was measured")?;
     let show = |o: &engine::Outcome| match o {
         Ok(m) => format!(
             "{:>7} {:>5.1} {:>5.1} {:>5.1} {:>4} {:>4.0} {:>4.1} {}",
@@ -85,15 +83,15 @@ fn cli(
     };
     println!("{:<38}     {:>7} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4}", "", "time", "supp", "sPLA", "total", "swap", "air", "hold");
     let report = &run.info.report;
-    for choice in &report.choices {
+    for choice in report.choices.iter().chain(report.options.iter().flat_map(|o| &o.choices)) {
         let name = if choice.suggested { format!("\n== {} (--export {})", choice.name, choice.id) } else { choice.name.clone() };
-        println!("{name:<38} ALL {}", show(&engine::totals(&choice.results)));
+        println!("{name}");
         for (plate, outcome) in &choice.results {
             println!("{:<38}  #{plate} {}", "", show(outcome));
         }
         if choice.suggested {
-            println!("   rotate plates: {:?}; more support on plates: {:?}; no support filament on plates: {:?}; settings: {:?}", choice.rotate,
-                choice.fuller_support(), choice.own_filament, choice.tweaks.iter().map(|t| &t.name).collect::<Vec<_>>());
+            println!("   turned: {}; more support: {}; no support filament: {}; settings: {:?}", !choice.turns.is_empty(),
+                !choice.fuller_support().is_empty(), !choice.own_filament.is_empty(), choice.tweaks.iter().map(|t| &t.name).collect::<Vec<_>>());
             for (_, _, note) in report.base().map(|b| engine::air_notes(choice, b)).unwrap_or_default() {
                 println!("   {note}");
             }
@@ -101,6 +99,12 @@ fn cli(
                 println!("   {note}");
             }
         }
+    }
+    println!("\nRotations tried, with full support (--export ID)");
+    for trial in &report.trials {
+        let (id, name, source) = (&trial.choice.id, &trial.choice.name, trial.source.label());
+        let result = trial.choice.results.get(&trial.plate).map(show).unwrap_or_default();
+        println!("{id:<14} {name:<24} {result} {} [{source}]", report.role(trial).unwrap_or(""));
     }
     if let Some(base) = report.base() {
         for note in engine::misuse_notes(&base.results) {
@@ -112,17 +116,99 @@ fn cli(
     }
     println!("\nStored in {} ({:.1} MB)", run.folder.display(), run.size() as f64 / 1e6);
 
-    if let Some((id, target)) = export {
-        let choice = report.choice(&id).ok_or(format!("there is no option called {id}"))?.clone();
-        let plates = choice.results.keys().copied().collect();
-        let (tx, rx) = channel();
-        engine::export(run.clone(), choice, plates, target, orca, jobs, stop(), tx);
-        for event in rx {
-            if let Event::Finished(result) = event {
-                println!("{}", result?);
-                break;
-            }
+    if let Some((name, target)) = export {
+        let chosen: Vec<_> = named(report, &name).into_iter().cloned().collect();
+        if chosen.is_empty() {
+            return Err(format!("there is no option called {name}"));
+        }
+        for choice in chosen {
+            let plates = choice.results.keys().copied().collect();
+            let (tx, rx) = channel();
+            engine::export(run.clone(), choice, plates, target.clone(), orca.clone(), jobs, stop(), tx);
+            println!("{}", wait(rx)?.1);
         }
     }
     Ok(())
+}
+
+/// The run and the message that background work ends with.
+fn wait(events: Receiver<Event>) -> Result<(Option<store::Run>, String), String> {
+    let mut run = None;
+    for event in events {
+        match event {
+            Event::Update(r) => run = Some(*r),
+            Event::Progress { .. } => {}
+            Event::Finished(result) => return Ok((run, result?)),
+        }
+    }
+    Err("the work stopped unexpectedly".into())
+}
+
+/// The plates and rotations to make options for: `best`, `now` or the name of one rotation.
+fn picks(report: &engine::Report, rotation: Option<&str>) -> Result<Vec<(u32, String)>, String> {
+    let plates = report.base().into_iter().flat_map(|b| b.results.keys().copied());
+    match rotation {
+        None => Ok(vec![]),
+        Some("now") => Ok(plates.map(|p| (p, engine::BASE.to_string())).collect()),
+        // A plate where nothing tried was good enough stays as it is.
+        Some("best") => Ok(plates.map(|p| (p, report.best_trial(p).map_or(engine::BASE.into(), |t| t.choice.id.clone()))).collect()),
+        Some(id) => match report.trials.iter().find(|t| t.choice.id == id) {
+            Some(t) => Ok(vec![(t.plate, id.to_string())]),
+            None => Err(format!("there is no rotation called {id}")),
+        },
+    }
+}
+
+/// The choice with this name, or the options of every plate that end in it, such as `balanced`.
+fn named<'a>(report: &'a engine::Report, name: &str) -> Vec<&'a engine::Choice> {
+    if let Some(choice) = report.choice(name) {
+        return vec![choice];
+    }
+    let end = format!("-{name}");
+    report.options.iter().flat_map(|o| &o.choices).filter(|c| c.suggested && c.id.ends_with(&end)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::{Choice, Options, Report, Trial, BASE};
+
+    fn choice(id: &str, plates: &[u32]) -> Choice {
+        Choice {
+            id: id.into(), name: String::new(), suggested: true, tweaks: vec![], changes: vec![], rotate: vec![],
+            support: Default::default(), own_filament: vec![], sturdy: false, turns: vec![], previews: Default::default(),
+            results: plates.iter().map(|p| (*p, Err(String::new()))).collect(),
+        }
+    }
+
+    fn report() -> Report {
+        let turn = orient::Rotation { item: 0, transform: "one".into(), angles: [0.0; 3] };
+        let trial = Trial { plate: 1, source: orient::Source::Flat, choice: Choice { turns: vec![turn.clone()], ..choice("rotation0a-1", &[1]) } };
+        Report {
+            choices: vec![choice(BASE, &[1, 2])], trials: vec![trial], sturdy_rotations: [(1, vec![turn])].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rotations_are_picked_by_name() {
+        let pick = |r| picks(&report(), r).map(|l| l.into_iter().map(|(p, id)| format!("{p} {id}")).collect::<Vec<_>>());
+        assert!(pick(None).unwrap().is_empty());
+        assert_eq!(pick(Some("now")).unwrap(), ["1 base", "2 base"]);
+        assert_eq!(pick(Some("best")).unwrap(), ["1 rotation0a-1", "2 base"]);
+        assert_eq!(pick(Some("rotation0a-1")).unwrap(), ["1 rotation0a-1"]);
+        assert!(pick(Some("rotation9a-1")).is_err());
+    }
+
+    #[test]
+    fn options_are_exported_for_every_plate_that_has_them() {
+        let mut report = report();
+        for (plate, rotation, id) in [(1, "rotation0a-1", "rotation0a-1-balanced"), (2, BASE, "now-2-balanced")] {
+            report.options.push(Options { plate, rotation: rotation.into(), choices: vec![choice(id, &[plate])] });
+        }
+        assert_eq!(named(&report, "balanced").len(), 2);
+        assert_eq!(named(&report, "now-2-balanced").len(), 1);
+        assert_eq!(named(&report, "rotation0a-1").len(), 1);
+        assert!(named(&report, "careful").is_empty() && named(&report, "anced").is_empty());
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "orca-optimizer"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 description = "Finds faster, lower-support settings for Snapmaker Orca / OrcaSlicer projects"
 

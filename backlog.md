@@ -11,7 +11,7 @@ trusted, and most of the open work depends on it.
       translucent white. If it was the support filament, that alone could explain the failure, and the hold scale has to
       be set again
 - [ ] Open `prints/200头-plate1-balanced.gcode` in Orca and look it over. Plates 2 and 4 are there too. Or make it yourself:
-      open `200头.3mf` in the app and press **Find faster settings**. Runs from before 0.4 don't have the hold check
+      open `200头.3mf` in the app, press **Try rotations**, then **Make options for this rotation**. Runs from before 0.4 don't have the hold check
 - [ ] Load the yellow in toolhead 4, clean the bed, print it, and watch the first centimetre
 - [ ] Don't print `200头-careful.3mf` again: its plate 1 is the one that failed. `200头-plate1-tilted.3mf` is better but
       not sturdy by the new score (0.52), so prefer Balanced
@@ -40,6 +40,10 @@ trusted, and most of the open work depends on it.
 - [x] Test projects that have post-processing scripts
 - [x] Full run of 0.4.0 on all four plates ([results](docs/design.md#results-on-the-test-project))
 - [x] Agent rules, design, decisions and session records
+- [x] Slice the 5 best rotations for each step size (90°, 45°, 30°, 15°), then turn the best around Z
+- [x] Show every rotation tried in the window, with its picture, time and hold
+- [x] Keep the preview in place while the rotations scroll
+- [x] Make Careful, Balanced and Aggressive only for the rotation the user picks
 
 ## Next
 
@@ -54,11 +58,13 @@ trusted, and most of the open work depends on it.
       add it to `samples/`
 - [ ] A way to note in the app how a print went, next to the past run. That gives the data for the item above
 - [ ] Install Rust properly on this computer. The copy used so far is in a temporary folder and may disappear
-- [ ] Try the 0.4.0 window by hand, and open a saved project with per-plate support in Orca. So far only tests and
+- [ ] Try the 0.6.0 window by hand, and open a saved project with per-plate support in Orca. So far only tests and
       drawn pictures of the window have been checked
 - [ ] Remove the import cycle between `project` and `orient` (move `Part` and `Rotation` to a module below both)
 - [ ] Remove the import cycle between `engine` and `store` (move `Report` and `Choice` below both)
 - [ ] A test that fails when a module uses one above it, as Charting has
+- [ ] Save the options picked for several plates as one project. Their settings differ and most apply to the whole
+      project, so today each plate needs its own project or G-code
 - [ ] Split `engine.rs`. At over 1,400 lines it slices, decides and exports
 
 ## Later

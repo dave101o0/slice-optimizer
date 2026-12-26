@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn replaces_only_the_requested_items() {
-        let change = |item| place_items(SCENE, &[Rotation { item, transform: "T".into() }]);
+        let change = |item| place_items(SCENE, &[Rotation { item, transform: "T".into(), angles: [0.0; 3] }]);
         let first = change(0).unwrap();
         assert!(first.contains(r#"objectid="12" transform="T" printable="1""#) && first.contains(r#"<item objectid="1"/>"#));
         assert!(change(1).unwrap().contains(r#"<item transform="T" objectid="1"/>"#));

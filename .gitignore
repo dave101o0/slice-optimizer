@@ -1,5 +1,5 @@
 /target
-/orca-optimizer.exe
+*.exe
 /prints
 
 # Local settings with a private key. Never commit

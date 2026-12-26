@@ -9,14 +9,45 @@ use std::collections::HashMap;
 use crate::hold::{firmness, Contact, STURDY, SUPPORT_SHARE};
 use crate::project::Part;
 
-type Vec3 = [f64; 3];
+pub type Vec3 = [f64; 3];
 type Mat3 = [[f64; 3]; 3];
 
 /// A new placement for one part (`item` counts the project's build items).
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rotation {
     pub item: usize,
     pub transform: String,
+    /// Degrees around the plate's X, then Y, then Z axis, from how the part stands in the project.
+    /// Missing in runs from before 0.5.
+    #[serde(default)]
+    pub angles: Vec3,
+}
+
+/// How a rotation was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Source {
+    /// Standing on one of the part's own flat sides.
+    Flat,
+    /// Turned around X and Y in steps of this many degrees.
+    Step(usize),
+    /// The slicer's auto-orient.
+    Slicer,
+    /// The best way up of each part on the plate, together.
+    Mixed,
+    /// One of the best, turned further around Z.
+    AroundZ,
+}
+
+impl Source {
+    pub fn label(self) -> String {
+        match self {
+            Source::Flat => "On a flat side".into(),
+            Source::Step(degrees) => format!("Steps of {degrees}\u{b0} around X and Y"),
+            Source::Slicer => "Orca's own suggestion".into(),
+            Source::Mixed => "The best way up of each part together".into(),
+            Source::AroundZ => "The best ones, turned around Z".into(),
+        }
+    }
 }
 
 /// Auto-orient logs one "best:x y z" line per part: the direction that should point up.
@@ -34,30 +65,46 @@ fn dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// The smallest rotation that points `v` straight up.
-fn upright(v: Vec3) -> Mat3 {
+/// Turning by `angles` degrees around X, then Y, then Z. Its rows are the new axes.
+fn turn(angles: Vec3) -> Mat3 {
+    let [(sx, cx), (sy, cy), (sz, cz)] = angles.map(|a| a.to_radians().sin_cos());
+    [
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+
+/// The turns around X and Y that point `v` straight up.
+fn tilt(v: Vec3) -> [f64; 2] {
     let len = dot(v, v).sqrt();
     let v = v.map(|c| c / len);
-    if v[2] < -0.999_999 {
-        return [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
-    }
-    // Rodrigues' formula for axis v x z.
-    let (x, y, k) = (v[1], -v[0], 1.0 / (1.0 + v[2]));
-    [
-        [1.0 - y * y * k, x * y * k, y],
-        [x * y * k, 1.0 - x * x * k, -x],
-        [-y, x, 1.0 - (x * x + y * y) * k],
-    ]
+    // Turned straight sideways, the angle around X makes no difference.
+    let x = if v[1].hypot(v[2]) < 1e-9 { 0.0 } else { v[1].atan2(v[2]) };
+    [x.to_degrees(), (-v[0]).clamp(-1.0, 1.0).asin().to_degrees()]
+}
+
+fn upright(v: Vec3) -> Mat3 {
+    let [x, y] = tilt(v);
+    turn([x, y, 0.0])
 }
 
 fn cross(a: Vec3, b: Vec3) -> Vec3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-/// Degrees between directions tried, on top of every flat face.
-const STEP: usize = 15;
-/// Stances closer together than this are the same for our purpose.
+/// Degrees between the directions tried. Each size gets its own picks, so that the plain positions
+/// (on the back, on a side) are sliced too, and not only the finest steps around one good spot.
+pub const STEPS: [usize; 4] = [90, 45, 30, 15];
+/// How many ways up to slice for each of `STEPS`, and for the flat sides.
+pub const PER_SOURCE: usize = 5;
+/// Degrees between turns around Z that are tried for the least room.
+const Z_STEP: usize = 15;
+/// Ways up from the same source are at least this many degrees apart.
 const APART: f64 = 10.0;
+/// Ways up closer together than this are the same, whatever the source. A flat side only holds
+/// when it is met exactly: 8 degrees off cut the foot of a helmet from 88 to 3 mm2.
+const SAME: f64 = 2.0;
 /// How much of an overhang supports usually touch once sliced.
 const TOUCHED: f64 = 0.5;
 
@@ -127,19 +174,23 @@ fn stand(faces: &[Face], up: Vec3, overhang: f64) -> Stance {
     Stance { up, support, height: high - low, hold: firmness(&contacts, high - low) }
 }
 
-/// Every `STEP` degrees around X and Y, and every flat face big enough to stand on.
-fn directions(faces: &[Face]) -> Vec<Vec3> {
+/// Every direction reached by turning around X and Y in steps of this many degrees.
+fn grid(step: usize) -> Vec<Vec3> {
     let mut list = Vec::new();
-    for x in (0..360).step_by(STEP) {
-        for y in (-90i32..=90).step_by(STEP) {
+    for x in (0..360).step_by(step) {
+        for y in (-90i32..=90).step_by(step) {
             // Turned straight sideways, the angle around X makes no difference.
             if y.abs() == 90 && x > 0 {
                 continue;
             }
-            let ((sx, cx), (sy, cy)) = ((x as f64).to_radians().sin_cos(), (y as f64).to_radians().sin_cos());
-            list.push([-sy, cy * sx, cy * cx]);
+            list.push(turn([x as f64, y as f64, 0.0])[2]);
         }
     }
+    list
+}
+
+/// Every flat side big enough to stand on, the largest first.
+fn flat_sides(faces: &[Face]) -> Vec<Vec3> {
     let mut flat: HashMap<[i32; 3], (f64, Vec3)> = HashMap::new();
     for f in faces {
         let sum = flat.entry(f.normal.map(|v| (v * 50.0).round() as i32)).or_default();
@@ -148,108 +199,145 @@ fn directions(faces: &[Face]) -> Vec<Vec3> {
     }
     let mut flat: Vec<(f64, Vec3)> = flat.into_values().filter(|f| f.0 >= 10.0).collect();
     flat.sort_by(|a, b| b.0.total_cmp(&a.0));
-    list.extend(flat.iter().take(250).map(|(_, n)| {
-        let length = dot(*n, *n).sqrt();
-        n.map(|v| -v / length)
-    }));
-    list
+    flat.iter()
+        .take(250)
+        .map(|(_, n)| {
+            let length = dot(*n, *n).sqrt();
+            n.map(|v| -v / length)
+        })
+        .collect()
 }
 
-/// The most promising ways up, best first: in turn for speed, for speed while standing
-/// sturdily, and for standing as firmly as possible.
-/// `overhang` is the support threshold angle. Straight up means leaving the part as it is.
+/// Whether two directions are less than this many degrees apart.
+fn close(a: Vec3, b: Vec3, degrees: f64) -> bool {
+    dot(a, b) > degrees.to_radians().cos()
+}
+
+/// The most promising stances, best first: in turn for speed, for speed while standing
+/// sturdily, and for standing as firmly as possible. Leaves out what is `taken` already.
+fn most_promising<'a>(all: &'a [Stance], cost: &dyn Fn(&Stance) -> f64, taken: &[Vec3]) -> Vec<&'a Stance> {
+    let shaky = |s: &Stance| (1.0 - s.hold / STURDY).max(0.0);
+    let sorted = |keep: &dyn Fn(&Stance) -> bool, by: &dyn Fn(&Stance) -> f64| {
+        let new = |s: &&Stance| keep(s) && !taken.iter().any(|t| close(*t, s.up, SAME));
+        let mut list: Vec<&Stance> = all.iter().filter(new).collect();
+        list.sort_by(|a, b| by(a).total_cmp(&by(b)));
+        list.into_iter()
+    };
+    let mut lists = [
+        sorted(&|_| true, &|s| cost(s) * (1.0 + 0.5 * shaky(s))),
+        sorted(&|s| s.hold >= STURDY, cost),
+        sorted(&|_| true, &|s| -s.hold / cost(s)),
+    ];
+    let mut picked: Vec<&Stance> = Vec::new();
+    loop {
+        let before = picked.len();
+        for list in &mut lists {
+            let next = list.find(|s| picked.iter().all(|p| !close(p.up, s.up, APART)));
+            picked.extend(next);
+        }
+        if picked.len() == before || picked.len() >= PER_SOURCE {
+            picked.truncate(PER_SOURCE);
+            return picked;
+        }
+    }
+}
+
+/// The most promising ways up from each source: the flat sides, then each of `STEPS`.
+/// `overhang` is the support threshold angle. Straight up means leaving the part as it is, which
+/// competes with the flat sides only.
 /// The number is what each costs in time and support, compared with 1.0 for the part as it is.
-pub fn stances(part: &Part, overhang: f64, count: usize) -> Vec<(Vec3, f64)> {
+pub fn stances(part: &Part, overhang: f64) -> Vec<(Source, Vec<(Vec3, f64)>)> {
+    const AS_IS: Vec3 = [0.0, 0.0, 1.0];
     let faces = faces(part);
     if faces.is_empty() {
         return vec![];
     }
     let overhang = if overhang > 0.0 { overhang.min(80.0) } else { 30.0 };
-    let now = stand(&faces, [0.0, 0.0, 1.0], overhang);
+    let now = stand(&faces, AS_IS, overhang);
     // Some allowance, or parts without any support now would never be turned.
     let spare = 500.0;
     let (support, height) = (now.support + spare, now.height.max(0.1));
     let cost = |s: &Stance| 0.6 * (s.support + spare) / support + 0.4 * s.height / height;
-    let shaky = |s: &Stance| (1.0 - s.hold / STURDY).max(0.0);
-    let all: Vec<Stance> =
-        directions(&faces).into_iter().map(|up| stand(&faces, up, overhang)).chain([now]).collect();
 
-    let mut quick: Vec<&Stance> = all.iter().collect();
-    quick.sort_by(|a, b| (cost(a) * (1.0 + 0.5 * shaky(a))).total_cmp(&(cost(b) * (1.0 + 0.5 * shaky(b)))));
-    let mut firm: Vec<&Stance> = all.iter().filter(|s| s.hold >= STURDY).collect();
-    firm.sort_by(|a, b| cost(a).total_cmp(&cost(b)));
-
-    let mut picked: Vec<(Vec3, f64)> = Vec::new();
-    let mut firmest: Vec<&Stance> = all.iter().collect();
-    firmest.sort_by(|a, b| (b.hold / cost(b)).total_cmp(&(a.hold / cost(a))));
-    let mut lists = [quick.into_iter(), firm.into_iter(), firmest.into_iter()];
-    let limit = APART.to_radians().cos();
-    while picked.len() < count {
-        let new = |picked: &[(Vec3, f64)], s: &&Stance| picked.iter().all(|p| dot(p.0, s.up) < limit);
-        let before = picked.len();
-        for list in &mut lists {
-            if let Some(s) = list.find(|s| new(&picked, s)) {
-                picked.push((s.up, cost(s)));
-            }
-        }
-        if picked.len() == before {
-            break;
-        }
+    let sides = flat_sides(&faces).into_iter().chain([AS_IS]).collect();
+    let sources = [(Source::Flat, sides)].into_iter().chain(STEPS.map(|step| (Source::Step(step), grid(step))));
+    let mut taken: Vec<Vec3> = Vec::new();
+    let mut list = Vec::new();
+    for (source, ups) in sources {
+        let all: Vec<Stance> = ups.into_iter().map(|up| stand(&faces, up, overhang)).collect();
+        let picked: Vec<(Vec3, f64)> = most_promising(&all, &cost, &taken).iter().map(|s| (s.up, cost(s))).collect();
+        taken.extend(picked.iter().map(|p| p.0).chain([AS_IS]));
+        list.push((source, picked));
     }
-    picked.truncate(count);
-    picked
+    list
 }
 
-/// New placement for a part, resting on the bed and centred where it was.
-/// It is turned around Z as well, to take up no more room than before.
+/// A part's extent along one axis when placed like this.
+fn range(part: &Part, m: &[Vec3; 4], axis: usize) -> (f64, f64) {
+    part.vertices.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        let v = p[0] * m[0][axis] + p[1] * m[1][axis] + p[2] * m[2][axis] + m[3][axis];
+        (lo.min(v), hi.max(v))
+    })
+}
+
+/// How a part is turned by `angles`, before it is put back in place.
+fn turned(part: &Part, angles: Vec3) -> [Vec3; 4] {
+    let r = turn(angles);
+    let mut new = part.transform;
+    for row in 0..3 {
+        new[row] = [0, 1, 2].map(|col| dot(r[col], part.transform[row]));
+    }
+    new
+}
+
+/// New placement for a part turned by `angles`, resting on the bed and centred where it was.
+fn place(part: &Part, angles: Vec3) -> Rotation {
+    let mut new = turned(part, angles);
+    for axis in 0..2 {
+        let (a, b) = (range(part, &part.transform, axis), range(part, &new, axis));
+        new[3][axis] += (a.0 + a.1) / 2.0 - (b.0 + b.1) / 2.0;
+    }
+    new[3][2] -= range(part, &new, 2).0;
+    let transform = new.iter().flatten().map(|v| format!("{v:.9}")).collect::<Vec<_>>().join(" ");
+    Rotation { item: part.item, transform, angles: angles.map(|a| a.rem_euclid(360.0)) }
+}
+
+/// The turn around Z that takes up the least room compared with the part as it is.
+fn least_room(part: &Part, [x, y]: [f64; 2]) -> f64 {
+    let size = |m: &[Vec3; 4], axis: usize| {
+        let (lo, hi) = range(part, m, axis);
+        hi - lo
+    };
+    let room = [0, 1].map(|axis| size(&part.transform, axis));
+    let growth = |z: f64| {
+        let m = turned(part, [x, y, z]);
+        (0..2).map(|axis| (size(&m, axis) - room[axis]).max(0.0)).sum::<f64>()
+    };
+    let (mut best, mut least) = (0.0, growth(0.0));
+    for z in (Z_STEP..360).step_by(Z_STEP).map(|z| z as f64) {
+        let grows = growth(z);
+        if grows < least - 0.5 {
+            (best, least) = (z, grows);
+        }
+    }
+    best
+}
+
+/// New placement for a part with `up` on top, turned around Z to take up no more room than before.
 /// None if it already stands that way.
 pub fn rotate(part: &Part, up: Vec3) -> Option<Rotation> {
     let len = dot(up, up).sqrt();
     if len < 0.5 || up[2] / len > 0.99996 || part.vertices.is_empty() {
         return None; // within half a degree
     }
-    let tilt = upright(up);
-    let old = part.transform;
-    let placed = |angle: usize| {
-        let (s, c) = (angle as f64).to_radians().sin_cos();
-        let turned = [0, 1].map(|i| [0, 1, 2].map(|k| if i == 0 { c * tilt[0][k] - s * tilt[1][k] } else { s * tilt[0][k] + c * tilt[1][k] }));
-        let r = [turned[0], turned[1], tilt[2]];
-        let mut new = old;
-        for row in 0..3 {
-            for col in 0..3 {
-                new[row][col] = dot(r[col], old[row]);
-            }
-        }
-        new
-    };
-    let range = |m: &[Vec3; 4], axis: usize| {
-        part.vertices.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
-            let v = p[0] * m[0][axis] + p[1] * m[1][axis] + p[2] * m[2][axis] + m[3][axis];
-            (lo.min(v), hi.max(v))
-        })
-    };
-    let size = |m: &[Vec3; 4], axis: usize| {
-        let (lo, hi) = range(m, axis);
-        hi - lo
-    };
-    let room = [size(&old, 0), size(&old, 1)];
-    let growth = |m: &[Vec3; 4]| (size(m, 0) - room[0]).max(0.0) + (size(m, 1) - room[1]).max(0.0);
-    let mut new = placed(0);
-    let mut least = growth(&new);
-    for angle in (STEP..360).step_by(STEP) {
-        let other = placed(angle);
-        let grows = growth(&other);
-        if grows < least - 0.5 {
-            (new, least) = (other, grows);
-        }
-    }
-    for axis in 0..2 {
-        let (a, b) = (range(&old, axis), range(&new, axis));
-        new[3][axis] += (a.0 + a.1) / 2.0 - (b.0 + b.1) / 2.0;
-    }
-    new[3][2] -= range(&new, 2).0;
-    let transform = new.iter().flatten().map(|v| format!("{v:.9}")).collect::<Vec<_>>().join(" ");
-    Some(Rotation { item: part.item, transform })
+    let [x, y] = tilt(up);
+    Some(place(part, [x, y, least_room(part, [x, y])]))
+}
+
+/// The same way up, turned `degrees` further around Z.
+pub fn spin(part: &Part, rotation: &Rotation, degrees: f64) -> Rotation {
+    let [x, y, z] = rotation.angles;
+    place(part, [x, y, z + degrees])
 }
 
 #[cfg(test)]
@@ -322,9 +410,7 @@ mod tests {
         // Tilted by an angle that is not on the grid, so only the flat faces can find it.
         let up = [0.0, (37.0f64).to_radians().sin(), (37.0f64).to_radians().cos()];
         let part = block([40.0, 30.0, 10.0], up);
-        let best = stances(&part, 35.0, 4);
-        assert_eq!(best.len(), 4);
-        let r = rotate(&part, best[0].0).unwrap();
+        let r = rotate(&part, stances(&part, 35.0)[0].1[0].0).unwrap();
         let t: Vec<f64> = r.transform.split(' ').map(|v| v.parse().unwrap()).collect();
         assert!((t[8].abs() - 1.0).abs() < 1e-4 && (t[11] - 5.0).abs() < 1e-3, "{t:?}");
     }
@@ -332,7 +418,7 @@ mod tests {
     #[test]
     fn a_part_that_stands_well_is_left_alone() {
         let part = block([40.0, 30.0, 10.0], [0.0, 0.0, 1.0]);
-        assert!(rotate(&part, stances(&part, 35.0, 3)[0].0).is_none());
+        assert!(rotate(&part, stances(&part, 35.0)[0].1[0].0).is_none());
     }
 
     #[test]
@@ -345,6 +431,93 @@ mod tests {
         assert!((size(0) + size(1) - 72.4).abs() < 0.1, "{} x {}", size(0), size(1));
     }
 
+    #[test]
+    fn every_step_gets_its_own_ways_up() {
+        let part = block([40.0, 30.0, 10.0], [0.0, 0.0, 1.0]);
+        let all = stances(&part, 35.0);
+        let sources: Vec<Source> = all.iter().map(|s| s.0).collect();
+        assert_eq!(sources, [Source::Flat].into_iter().chain(STEPS.map(Source::Step)).collect::<Vec<_>>());
+        for (source, ups) in &all[1..] {
+            // A box has six sides: as it is, four more that are flat, and one that is left for the 90 degree steps.
+            let left = if *source == Source::Step(90) { 6 - all[0].1.len() } else { PER_SOURCE };
+            assert_eq!(ups.len(), left, "{source:?}");
+            assert!(ups.iter().all(|u| !close(u.0, [0.0, 0.0, 1.0], SAME)), "{source:?} repeats the part as it is");
+        }
+        // No way up is sliced twice, and those of one source are not all around the same spot.
+        let ups: Vec<(usize, Vec3)> = all.iter().enumerate().flat_map(|(i, s)| s.1.iter().map(move |u| (i, u.0))).collect();
+        for (n, a) in ups.iter().enumerate() {
+            for b in &ups[n + 1..] {
+                assert!(!close(a.1, b.1, if a.0 == b.0 { APART } else { SAME }), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_widest_steps_cover_every_side() {
+        assert_eq!(STEPS.map(|s| grid(s).len()), [6, 26, 62, 266]);
+        // On its back, on its face, both sides and upside down, for a part whose sides are flat or not.
+        let mut leaning = block([40.0, 30.0, 60.0], [0.2, 0.3, 0.9]);
+        leaning.triangles.truncate(9); // an open mesh must not matter
+        let ups = &stances(&leaning, 35.0)[1].1;
+        for side in [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]] {
+            assert!(ups.iter().any(|u| close(u.0, side, SAME)), "{side:?} in {ups:?}");
+        }
+    }
+
+    #[test]
+    fn directions_just_inside_and_outside_the_limit() {
+        let at = |degrees: f64| turn([degrees, 0.0, 0.0])[2];
+        assert!(close(at(0.0), at(SAME - 0.01), SAME) && !close(at(0.0), at(SAME + 0.01), SAME));
+    }
+
+    #[test]
+    fn a_part_without_a_mesh_has_nothing_to_try() {
+        let part = Part { vertices: vec![], triangles: vec![], ..block([1.0, 1.0, 1.0], [0.0, 0.0, 1.0]) };
+        assert!(stances(&part, 35.0).is_empty() && rotate(&part, [0.0, 1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn angles_reproduce_the_placement() {
+        // Around X, then Y, then Z: the order in which someone would repeat it in Orca.
+        let corner = [1.0, 2.0, 3.0];
+        let apply = |m: Mat3, p: Vec3| m.map(|row| dot(row, p));
+        let one_by_one = [[90.0, 0.0, 0.0], [0.0, 45.0, 0.0], [0.0, 0.0, 30.0]].iter().fold(corner, |p, a| apply(turn(*a), p));
+        let at_once = apply(turn([90.0, 45.0, 30.0]), corner);
+        assert!((0..3).all(|i| (one_by_one[i] - at_once[i]).abs() < 1e-9), "{one_by_one:?} {at_once:?}");
+        assert!((apply(turn([90.0, 0.0, 0.0]), [0.0, 1.0, 0.0])[2] - 1.0).abs() < 1e-9, "the back goes up");
+
+        let mut part = block([40.0, 30.0, 10.0], [0.0, 0.0, 1.0]);
+        for mirrored in [false, true] {
+            if mirrored {
+                part.transform[0] = part.transform[0].map(|v| -v);
+            }
+            let r = rotate(&part, [0.0, -1.0, 0.0]).unwrap();
+            assert_eq!((r.angles[0].round(), r.angles[1].round()), (270.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn spinning_keeps_the_way_up() {
+        let part = block([40.0, 30.0, 10.0], [0.0, 0.0, 1.0]);
+        let numbers = |r: &Rotation| r.transform.split(' ').map(|v| v.parse().unwrap()).collect::<Vec<f64>>();
+        let first = rotate(&part, [0.0, 1.0, 0.0]).unwrap();
+        for degrees in [0.0, 90.0, 359.0, 360.0] {
+            let other = spin(&part, &first, degrees);
+            let (a, b) = (numbers(&first), numbers(&other));
+            for i in [2, 5, 8, 9, 10, 11] {
+                assert!((a[i] - b[i]).abs() < 1e-6, "{degrees}: {a:?} {b:?}");
+            }
+            assert!(other.angles.iter().all(|v| (0.0..360.0).contains(v)));
+        }
+        assert_ne!(numbers(&first)[..2], numbers(&spin(&part, &first, 90.0))[..2]);
+    }
+
+    #[test]
+    fn rotations_from_older_runs_still_open() {
+        let old: Rotation = serde_json::from_str(r#"{"item":2,"transform":"1 0 0"}"#).unwrap();
+        assert_eq!((old.item, old.angles), (2, [0.0; 3]));
+    }
+
     /// Not a check: `PROJECT=a.3mf PLATE=1 cargo test show_stances -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -354,10 +527,13 @@ mod tests {
         for part in project.parts(var("PLATE").parse().unwrap()).unwrap() {
             let (start, faces) = (std::time::Instant::now(), faces(&part));
             let angle = project.number("support_threshold_angle").unwrap_or(0.0);
-            println!("part {}: {} faces, {} directions", part.item, faces.len(), directions(&faces).len());
-            for up in [[0.0, 0.0, 1.0]].into_iter().chain(stances(&part, angle, 10).into_iter().map(|s| s.0)) {
-                let s = stand(&faces, up, angle);
-                println!("  up {:.2?} support {:.0} height {:.1} hold {:.2}", s.up, s.support, s.height, s.hold);
+            println!("part {}: {} faces", part.item, faces.len());
+            for (source, ups) in stances(&part, angle) {
+                println!("  {}", source.label());
+                for (up, cost) in ups {
+                    let (s, [x, y]) = (stand(&faces, up, angle), tilt(up));
+                    println!("    x {x:.0} y {y:.0} cost {cost:.2} support {:.0} height {:.1} hold {:.2}", s.support, s.height, s.hold);
+                }
             }
             println!("  {:?}", start.elapsed());
         }

@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
 
-use crate::engine::{self, Choice, Event, Outcome, Report, Risk, BASE};
+use crate::engine::{self, Choice, Event, Options, Outcome, Report, Risk, Trial, BASE};
 use crate::gcode::Metrics;
+use crate::hold::SHAKY;
+use crate::orient::Source;
 use crate::preview::{self, Camera, Preview, Show};
 use crate::project::Project;
 use crate::store::{self, Run};
@@ -19,6 +21,13 @@ use crate::store::{self, Run};
 const GOOD: Color32 = Color32::from_rgb(70, 170, 105);
 const BAD: Color32 = Color32::from_rgb(215, 95, 80);
 const WARN: Color32 = Color32::from_rgb(205, 145, 45);
+/// Rotations shown side by side.
+const TILES: usize = 5;
+/// Height of the pinned pictures: a share of the window, so the rotations below stay in view.
+const PINNED_SHARE: f32 = 0.34;
+const PINNED_HEIGHT: std::ops::RangeInclusive<f32> = 130.0..=420.0;
+/// Room for warnings above the buttons before they scroll. About four lines.
+const NOTES_HEIGHT: f32 = 76.0;
 
 pub fn duration(seconds: f64) -> String {
     let minutes = (seconds / 60.0).round() as i64;
@@ -54,8 +63,18 @@ struct Busy {
     done: usize,
     total: usize,
     text: String,
-    /// Measuring a project, as opposed to writing G-code.
-    testing: bool,
+    job: Job,
+}
+
+/// What the background work is for.
+#[derive(Clone, PartialEq)]
+enum Job {
+    /// Trying rotations of a project.
+    Test,
+    /// Making options for one rotation of a plate.
+    Options { plate: u32, rotation: String },
+    /// Writing G-code.
+    Export,
 }
 
 #[derive(PartialEq)]
@@ -120,6 +139,8 @@ pub struct App {
     view: Option<u32>,
     preview_plate: u32,
     choice: String,
+    /// The rotation picked for each plate: a trial, or `BASE`.
+    picks: BTreeMap<u32, String>,
     camera: Camera,
     show: Show,
     pictures: Pictures,
@@ -157,6 +178,7 @@ impl App {
             view: None,
             preview_plate: 0,
             choice: BASE.into(),
+            picks: BTreeMap::new(),
             camera: Camera::default(),
             show: Show::default(),
             pictures: Pictures::default(),
@@ -174,6 +196,7 @@ impl App {
         self.view = None;
         self.preview_plate = 0;
         self.choice = BASE.into();
+        self.picks.clear();
         self.pictures = Pictures::default();
         self.saved.clear();
         self.message = None;
@@ -222,8 +245,60 @@ impl App {
             Err(_) => self.project = None,
         }
         self.message = note.map(|n| (WARN, n.to_string()));
-        self.choice = best_choice(&run.info.report);
+        self.show_first_plate(&run.info.report);
         self.run = Some(run);
+    }
+
+    fn show_first_plate(&mut self, report: &Report) {
+        let first = report.base().and_then(|b| b.results.keys().next().copied());
+        self.choice.clear();
+        self.show_plate(report, first.unwrap_or(0));
+    }
+
+    /// Preview a plate, starting with the best that was made for it.
+    fn show_plate(&mut self, report: &Report, plate: u32) {
+        self.preview_plate = plate;
+        let pick = self.rotation(report);
+        let made = self.made(report);
+        if report.made_together() && made.is_none() {
+            // Options for all plates stay selected when another plate is shown.
+            if report.plate_of(&self.choice).is_some() || report.choice(&self.choice).is_none() {
+                self.choice = best_choice(&report.choices, report.base()).unwrap_or(BASE.into());
+            }
+            return;
+        }
+        self.choice = made.and_then(|o| best_choice(&o.choices, report.base())).unwrap_or(pick);
+    }
+
+    /// The rotation whose options are shown for this plate: the user's pick, or a good one to start with.
+    fn rotation(&self, report: &Report) -> String {
+        self.picks.get(&self.preview_plate).cloned().unwrap_or_else(|| first_pick(report, self.preview_plate))
+    }
+
+    /// The options made for that rotation, if there are any yet.
+    fn made<'a>(&self, report: &'a Report) -> Option<&'a Options> {
+        report.options(self.preview_plate, &self.rotation(report))
+    }
+
+    /// The plate that numbers are for. None is all plates, which only older runs have options for.
+    fn plate_shown(&self, report: &Report) -> Option<u32> {
+        let all = report.made_together() && self.made(report).is_none() && report.plate_of(&self.choice).is_none();
+        if all { self.view } else { Some(self.preview_plate) }
+    }
+
+    fn pick_rotation(&mut self, rotation: &str) {
+        self.picks.insert(self.preview_plate, rotation.into());
+        self.choice = rotation.into();
+    }
+
+    fn make_options(&mut self, run: &Run, rotation: &str) {
+        let Some(orca) = self.orca.clone() else { return self.fail("Orca was not found.") };
+        self.pick_rotation(rotation);
+        self.message = None;
+        let (run, plate, threads) = (run.clone(), self.preview_plate, self.threads);
+        let job = Job::Options { plate, rotation: rotation.into() };
+        let rotation = rotation.to_string();
+        self.work(job, |cancel, events| engine::options(run, plate, rotation, orca, threads, cancel, events));
     }
 
     fn start(&mut self) {
@@ -239,14 +314,14 @@ impl App {
         }
         self.clear_results();
         let threads = self.threads;
-        self.work(true, |cancel, events| engine::start(file, plates, orca, threads, cancel, events));
+        self.work(Job::Test, |cancel, events| engine::start(file, plates, orca, threads, cancel, events));
     }
 
-    fn work(&mut self, testing: bool, begin: impl FnOnce(Arc<AtomicBool>, std::sync::mpsc::Sender<Event>)) {
+    fn work(&mut self, job: Job, begin: impl FnOnce(Arc<AtomicBool>, std::sync::mpsc::Sender<Event>)) {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         begin(cancel.clone(), tx);
-        self.busy = Some(Busy { events: rx, cancel, done: 0, total: 1, text: String::new(), testing });
+        self.busy = Some(Busy { events: rx, cancel, done: 0, total: 1, text: String::new(), job });
     }
 
     fn poll(&mut self) {
@@ -260,20 +335,15 @@ impl App {
             }
         }
         let Some(result) = finished else { return };
-        let testing = busy.testing;
+        let job = busy.job.clone();
         self.busy = None;
         match result {
             Ok(text) => {
-                self.message = (!text.is_empty()).then_some((if testing { WARN } else { GOOD }, text));
-                if testing {
-                    self.runs = store::list();
-                    if let Some(run) = &self.run {
-                        self.choice = best_choice(&run.info.report);
-                    }
-                }
+                self.message = (!text.is_empty()).then_some((if job == Job::Test { WARN } else { GOOD }, text));
+                self.finished(job);
             }
             Err(e) => {
-                if testing {
+                if job == Job::Test {
                     self.clear_results(); // an unfinished run is not stored
                 }
                 self.message = Some((if e == "Stopped." { WARN } else { BAD }, e));
@@ -281,10 +351,29 @@ impl App {
         }
     }
 
+    /// Show what the work gave, unless the user is looking at something else by now.
+    fn finished(&mut self, job: Job) {
+        if job == Job::Export {
+            return;
+        }
+        self.runs = store::list();
+        let Some(report) = self.run.as_ref().map(|r| r.info.report.clone()) else { return };
+        match job {
+            Job::Options { plate, rotation } => {
+                if self.preview_plate == plate && self.choice == rotation {
+                    self.show_plate(&report, plate);
+                } else {
+                    let name = report.choice(&rotation).map_or("", |c| &c.name);
+                    self.message = Some((GOOD, format!("The options for plate {plate}, {name}, are ready.")));
+                }
+            }
+            _ if self.choice == BASE => self.show_first_plate(&report),
+            _ => {}
+        }
+    }
+
     fn save_project(&mut self, run: &Run, choice: &Choice) {
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("Orca project", &["3mf"])
-            .set_file_name(format!("{}-{}.3mf", run.name(), choice.name.to_lowercase().replace([' ', '(', ')'], "-")));
+        let mut dialog = rfd::FileDialog::new().add_filter("Orca project", &["3mf"]).set_file_name(file_name(run, choice));
         if let Some(folder) = run.info.project.parent().filter(|f| f.is_dir()) {
             dialog = dialog.set_directory(folder);
         }
@@ -309,13 +398,13 @@ impl App {
             dialog = dialog.set_directory(folder);
         }
         let Some(target) = dialog.pick_folder() else { return };
-        let plates = match self.view {
+        let plates = match self.plate_shown(&run.info.report) {
             Some(plate) => vec![plate],
             None => choice.results.keys().copied().collect(),
         };
         let (run, choice, threads) = (run.clone(), choice.clone(), self.threads);
         self.message = None;
-        self.work(false, |cancel, events| engine::export(run, choice, plates, target, orca, threads, cancel, events));
+        self.work(Job::Export, |cancel, events| engine::export(run, choice, plates, target, orca, threads, cancel, events));
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -430,7 +519,7 @@ impl App {
         } else {
             let ready = self.orca.is_some() && !self.selected.is_empty();
             ui.add_enabled_ui(ready, |ui| {
-                let text = if self.run.is_some() { "Test again" } else { "Find faster settings" };
+                let text = if self.run.is_some() { "Test again" } else { "Try rotations" };
                 let button = egui::Button::new(RichText::new(text).strong());
                 if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
                     self.start();
@@ -468,10 +557,9 @@ impl App {
                             };
                             small(ui, run.info.created.clone());
                             small(ui, plate_list(&run.info.plates));
-                            let time = |c: Option<&Choice>| c.and_then(|c| engine::totals(&c.results).ok()).map(|m| m.seconds);
-                            let report = &run.info.report;
-                            if let (Some(old), Some(new)) = (time(report.base()), time(report.choice(&best_choice(report)))) {
-                                small(ui, format!("{} \u{2192} {}", duration(old), duration(new)));
+                            let gains = gains(&run.info.report);
+                            if !gains.is_empty() {
+                                small(ui, gains);
                             }
                         });
                     });
@@ -532,7 +620,7 @@ impl App {
             if self.busy.is_none() && self.message.is_none() {
                 ui.centered_and_justified(|ui| {
                     ui.weak(if self.project.is_some() {
-                        "Tick the plates to include, then press \"Find faster settings\".\nYour original project is never changed."
+                        "Tick the plates to include, then press \"Try rotations\".\nYour original project is never changed."
                     } else {
                         "Open a project saved from Snapmaker Orca or OrcaSlicer, or pick a past run."
                     });
@@ -560,9 +648,13 @@ impl App {
             ui.colored_label(WARN, format!("Rotation was not tested for {}: its parts could not be read or sliced.", plate_list(&report.no_rotation)));
         }
         if !base.results.contains_key(&self.preview_plate) {
-            self.preview_plate = base.results.keys().next().copied().unwrap_or(0);
+            self.show_first_plate(report);
         }
-        if base.results.len() > 1 {
+        // A rotation belongs to one plate, so neither it nor its options stay selected on another.
+        if report.plate_of(&self.choice).is_some_and(|p| p != self.preview_plate) {
+            self.show_plate(report, self.preview_plate);
+        }
+        if base.results.len() > 1 && report.made_together() {
             ui.horizontal(|ui| {
                 ui.label("Totals for:");
                 ui.selectable_value(&mut self.view, None, "All plates");
@@ -574,16 +666,12 @@ impl App {
             });
             ui.add_space(4.0);
         }
+        let choice = report.choice(&self.choice).unwrap_or(base).clone();
+        self.pinned(ui, &run, base, &choice);
+        ui.separator();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            self.cards(ui, &run);
-            ui.add_space(8.0);
-            let choice = report.choice(&self.choice).unwrap_or(base);
-            self.compare(ui, &run, base, choice);
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new("Everything tested (click a row to preview it)").default_open(true).show(ui, |ui| {
-                self.table(ui, report);
-            });
-            ui.add_space(6.0);
+            self.rotations(ui, &run);
+            self.table(ui, report);
             let noise = if report.noise >= 0.005 {
                 format!("Slicing the same settings again varied by up to {:.0}%, so smaller gains were ignored. ", report.noise * 100.0)
             } else {
@@ -596,51 +684,64 @@ impl App {
         });
     }
 
-    fn pick(&self, choice: &Choice) -> Option<Outcome> {
-        match self.view {
+    /// Everything about the selected choice. It stays in place while the rotations scroll.
+    fn pinned(&mut self, ui: &mut egui::Ui, run: &Run, base: &Choice, choice: &Choice) {
+        let height = (ui.available_height() * PINNED_SHARE).clamp(*PINNED_HEIGHT.start(), *PINNED_HEIGHT.end());
+        self.view_controls(ui, &run.info.report, base);
+        self.compare(ui, run, base, choice, height);
+        self.cards(ui, run);
+        self.changes(ui, choice);
+        self.notes(ui, run, base, choice);
+        self.actions(ui, run, base, choice);
+    }
+
+    fn pick(&self, report: &Report, choice: &Choice) -> Option<Outcome> {
+        match self.plate_shown(report) {
             None => (!choice.results.is_empty()).then(|| engine::totals(&choice.results)),
             Some(plate) => choice.results.get(&plate).cloned(),
         }
     }
 
-    /// The suggestions, side by side.
+    /// The suggestions, side by side. The pictures above show the one that is selected.
     fn cards(&mut self, ui: &mut egui::Ui, run: &Run) {
         let report = &run.info.report;
-        let list: Vec<&Choice> = report.base().into_iter().chain(report.choices.iter().filter(|c| c.suggested)).collect();
+        let made = self.made(report);
+        let list: Vec<&Choice> = report.base().into_iter().chain(suggestions(report, made)).collect();
+        if let Some(options) = made {
+            let name = if options.rotation == BASE { "the plate as placed now" } else { report.choice(&options.rotation).map_or("", |c| &c.name) };
+            ui.label(RichText::new(match list.len() {
+                1 => format!("Nothing tested was a worthwhile improvement for {name}."),
+                _ => format!("Options for {name}"),
+            }).small().weak());
+        }
         if list.len() < 2 {
             return;
         }
-        let Some(Ok(base)) = self.pick(list[0]) else { return };
+        let Some(Ok(base)) = self.pick(report, list[0]) else { return };
         ui.columns(list.len(), |columns| {
             for (ui, choice) in columns.iter_mut().zip(list) {
-                let chosen = self.choice == choice.id;
-                let mut frame = egui::Frame::group(ui.style()).inner_margin(8.0);
-                if chosen {
+                let mut frame = egui::Frame::group(ui.style()).inner_margin(6.0);
+                if self.choice == choice.id {
                     frame = frame.stroke(egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color));
                 }
                 let response = frame.show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.set_min_height(198.0);
-                    let width = ui.available_width();
-                    self.picture(ui, run, choice, "card", Camera::default(), Show::default(), egui::vec2(width, 96.0), Sense::hover());
-                    let name = if choice.id == BASE { "Current" } else { &choice.name };
+                    ui.set_min_height(66.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     let label = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).selectable(false));
-                    label(ui, RichText::new(name).strong());
-                    let Some(Ok(m)) = self.pick(choice) else { return };
-                    label(ui, RichText::new(duration(m.seconds)).size(22.0));
-                    if choice.id != BASE {
-                        let color = if m.seconds < base.seconds { GOOD } else { WARN };
-                        label(ui, RichText::new(change(m.seconds, base.seconds)).color(color));
-                    }
+                    label(ui, RichText::new(if choice.id == BASE { "Current" } else { &choice.name }).strong());
+                    let Some(Ok(m)) = self.pick(report, choice) else { return };
+                    ui.horizontal(|ui| {
+                        label(ui, RichText::new(duration(m.seconds)).size(18.0));
+                        if choice.id != BASE {
+                            let color = if m.seconds < base.seconds { GOOD } else { WARN };
+                            label(ui, RichText::new(change(m.seconds, base.seconds)).color(color));
+                        }
+                    });
                     label(ui, RichText::new(format!("{:.1} g supports, {} swaps", m.support_g, m.swaps)).small());
-                    if m.droops() {
-                        label(ui, RichText::new(format!("{} over air", area(m.over_air()))).small().color(WARN));
-                    }
-                    if m.loose().is_some() {
-                        label(ui, RichText::new("may come loose").small().color(WARN));
-                    }
-                    if !m.warnings.is_empty() {
-                        label(ui, RichText::new(warnings(&m)).small().color(BAD));
+                    let (text, color) = problems(&m);
+                    if !text.is_empty() {
+                        label(ui, RichText::new(text).small().color(color));
                     }
                 }).response;
                 let area = ui.interact(response.rect, ui.id().with(("card", &choice.id)), Sense::click());
@@ -649,6 +750,69 @@ impl App {
                 }
             }
         });
+        ui.add_space(4.0);
+    }
+
+    /// Every rotation that was sliced for the current plate, grouped by how it was found.
+    fn rotations(&mut self, ui: &mut egui::Ui, run: &Run) {
+        let plate = self.preview_plate;
+        let trials: Vec<&Trial> = run.info.report.trials.iter().filter(|t| t.plate == plate).collect();
+        if trials.is_empty() {
+            return;
+        }
+        let Some(base) = run.info.report.base() else { return };
+        let title = format!("Rotations tried on plate {plate} ({}, click one to see it above)", trials.len());
+        egui::CollapsingHeader::new(title).id_salt("rotations").default_open(true).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new("All of these have full support, to compare them fairly. Options leave out support \
+                that is not needed, so there the same rotation can be much faster.").small().weak()).wrap());
+            for (title, tiles) in tile_rows(&trials) {
+                ui.weak(title);
+                for row in tiles.chunks(TILES) {
+                    ui.columns(TILES, |columns| {
+                        for (ui, tile) in columns.iter_mut().zip(row) {
+                            match tile {
+                                Some(t) => self.tile(ui, run, &t.choice, run.info.report.role(t), &trial_details(t)),
+                                None => self.tile(ui, run, base, None, "How the parts stand in your project"),
+                            }
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    /// One rotation: how it stands on the bed, and what came out.
+    fn tile(&mut self, ui: &mut egui::Ui, run: &Run, choice: &Choice, role: Option<&str>, details: &str) {
+        let plate = self.preview_plate;
+        let mut frame = egui::Frame::group(ui.style()).inner_margin(6.0);
+        if self.choice == choice.id {
+            frame = frame.stroke(egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color));
+        }
+        let response = frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(148.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let size = egui::vec2(ui.available_width(), 92.0);
+            self.picture(ui, run, choice, "tile", Camera::default(), Show::default(), size, Sense::hover());
+            let label = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).selectable(false));
+            let made = if run.info.report.options(plate, &choice.id).is_some() { " (has options)" } else { "" };
+            label(ui, RichText::new(format!("{}{made}", choice.name)).small().strong());
+            match choice.results.get(&plate) {
+                Some(Ok(m)) => {
+                    label(ui, RichText::new(format!("{}, {} swaps", duration(m.seconds), m.swaps)).small());
+                    label(ui, trial_verdict(m, role));
+                }
+                _ => {
+                    label(ui, RichText::new("could not be sliced").small().color(BAD));
+                }
+            }
+        }).response;
+        let area = ui.interact(response.rect, ui.id().with(("tile", &choice.id)), Sense::click());
+        if area.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(details).clicked() {
+            self.pick_rotation(&choice.id);
+        }
     }
 
     /// Draw a choice's preview for the current plate.
@@ -662,7 +826,7 @@ impl App {
         let pixels = [(size.x * scale) as usize, (size.y * scale) as usize].map(|v| v.clamp(16, 1600));
         let picture = choice.previews.get(&self.preview_plate).filter(|_| ui.is_rect_visible(rect)).and_then(|key| {
             let file = store::preview_path(&run.folder, key);
-            self.pictures.get(ui.ctx(), format!("{slot}-{}", if slot == "card" { &choice.id } else { "" }), file, camera, show, pixels)
+            self.pictures.get(ui.ctx(), format!("{slot}-{}", if slot == "tile" { &choice.id } else { "" }), file, camera, show, pixels)
         });
         match picture {
             Some(texture) => {
@@ -677,13 +841,15 @@ impl App {
         response
     }
 
-    /// Large previews of the current settings and the chosen option, turned together.
-    fn compare(&mut self, ui: &mut egui::Ui, run: &Run, base: &Choice, choice: &Choice) {
+    /// Which plate, from which side, and what to show.
+    fn view_controls(&mut self, ui: &mut egui::Ui, report: &Report, base: &Choice) {
         ui.horizontal_wrapped(|ui| {
             if base.results.len() > 1 {
                 ui.weak("Preview:");
                 for plate in base.results.keys() {
-                    ui.selectable_value(&mut self.preview_plate, *plate, format!("Plate {plate}"));
+                    if ui.selectable_label(self.preview_plate == *plate, format!("Plate {plate}")).clicked() {
+                        self.show_plate(report, *plate);
+                    }
                 }
                 ui.separator();
             }
@@ -713,10 +879,14 @@ impl App {
             ui.add(egui::Slider::new(&mut percent, 2.0..=100.0).suffix("%").fixed_decimals(0).text("height shown"));
             self.show.cut = percent / 100.0;
         });
+    }
+
+    /// Large pictures of the current settings and the chosen option, turned together.
+    fn compare(&mut self, ui: &mut egui::Ui, run: &Run, base: &Choice, choice: &Choice, height: f32) {
         let same = choice.id == base.id;
         let count = if same { 1.0 } else { 2.0 };
         let gap = ui.spacing().item_spacing.x;
-        let size = egui::vec2((ui.available_width() - gap * (count - 1.0)) / count, 330.0);
+        let size = egui::vec2((ui.available_width() - gap * (count - 1.0)) / count, height);
         ui.horizontal(|ui| {
             for (slot, c) in [("left", base), ("right", choice)].into_iter().take(count as usize) {
                 let area = self.picture(ui, run, c, slot, self.camera, self.show, size, Sense::drag());
@@ -747,9 +917,12 @@ impl App {
             }
         });
         ui.add_space(4.0);
+    }
 
+    /// What the chosen option changes.
+    fn changes(&mut self, ui: &mut egui::Ui, choice: &Choice) {
         ui.horizontal_wrapped(|ui| {
-            ui.strong(if same { "Current settings" } else { &choice.name });
+            ui.strong(if choice.id == BASE { "Current settings" } else { &choice.name });
             if !choice.rotate.is_empty() {
                 ui.label(format!("Rotates {}.", plate_list(&choice.rotate)));
             }
@@ -775,29 +948,59 @@ impl App {
                     .on_hover_text("Changed for the parts on these plates only, so nothing prints over air or stands loosely.");
             }
         });
-        for (plate, worse, text) in engine::air_notes(choice, base) {
-            ui.horizontal_wrapped(|ui| {
+    }
+
+    /// What could go wrong with the chosen option, and what it was made for.
+    fn notes(&mut self, ui: &mut egui::Ui, run: &Run, base: &Choice, choice: &Choice) {
+        let report = &run.info.report;
+        egui::ScrollArea::vertical().id_salt("notes").max_height(NOTES_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+            for (worse, text) in engine::hold_notes(choice, base) {
                 ui.colored_label(if worse { BAD } else { WARN }, text);
-                if ui.small_button("Show").clicked() {
-                    self.preview_plate = plate;
-                    self.show.air = true;
-                    self.camera = Camera { yaw: 0.0, pitch: -89.0, zoom: 1.0 };
-                }
-            });
-        }
-        for (worse, text) in engine::hold_notes(choice, base) {
-            ui.colored_label(if worse { BAD } else { WARN }, text);
-        }
+            }
+            for (plate, worse, text) in engine::air_notes(choice, base) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(if worse { BAD } else { WARN }, text);
+                    if ui.small_button("Show").clicked() {
+                        self.preview_plate = plate;
+                        self.show.air = true;
+                        self.camera = Camera { yaw: 0.0, pitch: -89.0, zoom: 1.0 };
+                    }
+                });
+            }
+            if report.trials.iter().any(|t| t.choice.id == choice.id) {
+                ui.weak("Sliced with your own settings and full support, to compare rotations.");
+            } else if let Some(plate) = report.plate_of(&choice.id).filter(|_| self.has_other_plates(run)) {
+                ui.weak(format!("Made for plate {plate} only. In a saved project its settings also apply to the other plates, which \
+                    were not checked with them, so print only plate {plate} from it."));
+            }
+        });
+    }
+
+    fn has_other_plates(&self, run: &Run) -> bool {
+        run.info.plates.len() > 1 || self.project.as_ref().is_some_and(|p| p.plates.len() > 1)
+    }
+
+    /// What can be done with the chosen option.
+    fn actions(&mut self, ui: &mut egui::Ui, run: &Run, base: &Choice, choice: &Choice) {
+        let report = &run.info.report;
         let ready = self.busy.is_none() && run.project_copy().is_file();
-        let sliced = self.pick(choice).is_some_and(|o| o.is_ok());
-        ui.horizontal(|ui| {
-            if same {
+        let one = self.plate_shown(report);
+        let sliced = match one {
+            Some(plate) => choice.results.get(&plate).is_some_and(|o| o.is_ok()),
+            None => engine::totals(&choice.results).is_ok(),
+        };
+        let hits = engine::collides(&choice.results);
+        ui.horizontal_wrapped(|ui| {
+            self.make_button(ui, run, choice, ready);
+            if choice.id == BASE {
                 if ui.add_enabled(ready, egui::Button::new("Open original in Orca")).clicked() {
                     self.open_in_orca(&run.info.project);
                 }
             } else {
-                if ui.add_enabled(ready && sliced, egui::Button::new("Save as new project..."))
-                    .on_hover_text("Includes the rotation shown above.").clicked()
+                if ui.add_enabled(ready && sliced && !hits, egui::Button::new("Save as new project..."))
+                    .on_hover_text("Includes the rotation shown above.")
+                    .on_disabled_hover_text(if hits { "A tool change could hit the print, so this cannot be saved." } else { "Not ready yet." })
+                    .clicked()
                 {
                     self.save_project(run, choice);
                 }
@@ -807,7 +1010,7 @@ impl App {
                     }
                 }
             }
-            let which = match self.view {
+            let which = match one {
                 Some(plate) if base.results.len() > 1 => format!("Slice plate {plate} to G-code..."),
                 _ if base.results.len() > 1 => "Slice all plates to G-code...".to_string(),
                 _ => "Slice to G-code...".to_string(),
@@ -820,6 +1023,33 @@ impl App {
         });
     }
 
+    /// Makes the options for a rotation. Not shown for options, or for a rotation that has them.
+    fn make_button(&mut self, ui: &mut egui::Ui, run: &Run, choice: &Choice, ready: bool) {
+        let (report, plate) = (&run.info.report, self.preview_plate);
+        let rotation = report.trials.iter().any(|t| t.choice.id == choice.id) || (choice.id == BASE && !report.made_together());
+        if !rotation || report.options(plate, &choice.id).is_some() {
+            return;
+        }
+        let working = Job::Options { plate, rotation: choice.id.clone() };
+        if self.busy.as_ref().is_some_and(|b| b.job == working) {
+            ui.weak("Making options for this rotation...");
+            return;
+        }
+        let allowed = engine::can_make(report, plate, &choice.id);
+        let text = if choice.id == BASE { "Make options without turning" } else { "Make options for this rotation" };
+        let ready = ready && self.orca.is_some();
+        if ui.add_enabled(ready && allowed.is_ok(), egui::Button::new(RichText::new(text).strong()))
+            .on_hover_text("Slices about 20 variations to find Careful, Balanced and Aggressive settings for it.")
+            .on_disabled_hover_text(if self.orca.is_none() { "Orca was not found." } else { "Not ready yet." })
+            .clicked()
+        {
+            self.make_options(run, &choice.id);
+        }
+        if let Err(reason) = allowed {
+            ui.colored_label(BAD, reason);
+        }
+    }
+
     fn open_in_orca(&mut self, file: &Path) {
         if let Some(orca) = &self.orca {
             if let Err(e) = Command::new(orca).arg(file).spawn() {
@@ -828,21 +1058,37 @@ impl App {
         }
     }
 
+    /// Every setting tested on its own, and the options, as numbers.
     fn table(&mut self, ui: &mut egui::Ui, report: &Report) {
+        let made = self.made(report);
+        let rows: Vec<&Choice> = match made {
+            Some(options) => report.base().into_iter().chain(&options.choices).collect(),
+            None => report.choices.iter().collect(),
+        };
+        if rows.len() < 2 {
+            return;
+        }
+        egui::CollapsingHeader::new("Everything tested (click a row to see it above)").default_open(true).show(ui, |ui| {
+            self.rows(ui, report, &rows);
+        });
+        ui.add_space(6.0);
+    }
+
+    fn rows(&mut self, ui: &mut egui::Ui, report: &Report, rows: &[&Choice]) {
         let Some(base) = report.base() else { return };
-        let old = self.pick(base).and_then(Result::ok);
+        let old = self.pick(report, base).and_then(Result::ok);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             egui::Grid::new("results").striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
                 for title in ["", "Time", "Change", "Supports", "Support filament", "Tower", "Total", "Swaps", "Over air", "Hold", ""] {
                     ui.weak(title);
                 }
                 ui.end_row();
-                for choice in &report.choices {
+                for choice in rows.iter().copied() {
                     // Totals only make sense once every plate has been measured.
-                    if self.view.is_none() && choice.results.len() < base.results.len() {
+                    if self.plate_shown(report).is_none() && choice.results.len() < base.results.len() {
                         continue;
                     }
-                    let Some(outcome) = self.pick(choice) else { continue };
+                    let Some(outcome) = self.pick(report, choice) else { continue };
                     if ui.selectable_label(self.choice == choice.id, &choice.name).clicked() {
                         self.choice = choice.id.clone();
                     }
@@ -933,12 +1179,12 @@ impl App {
 
 /// The suggestion to show first: the middle one if there are several, unless it may droop
 /// or come loose where the current settings do not.
-fn best_choice(report: &Report) -> String {
-    let suggested: Vec<&Choice> = report.choices.iter().filter(|c| c.suggested).collect();
-    let named = |id: &str| suggested.iter().find(|c| c.id == id);
+fn best_choice(choices: &[Choice], base: Option<&Choice>) -> Option<String> {
+    let suggested: Vec<&Choice> = choices.iter().filter(|c| c.suggested).collect();
+    let named = |id: &str| suggested.iter().find(|c| c.id.ends_with(id));
     let bad = |c: &Choice| {
         let worse = |b: &Choice| engine::hold_notes(c, b).iter().any(|n| n.0);
-        c.results.values().flatten().any(Metrics::droops) || report.base().is_some_and(worse)
+        c.results.values().flatten().any(Metrics::droops) || base.is_some_and(worse)
     };
     let pick = named("balanced")
         .into_iter()
@@ -947,7 +1193,113 @@ fn best_choice(report: &Report) -> String {
         .find(|c| !bad(c))
         .or(named("balanced"))
         .or(suggested.first());
-    pick.map_or(BASE.into(), |c| c.id.clone())
+    pick.map(|c| c.id.clone())
+}
+
+/// The rotation to show first on a plate: the last one options were made for, or the best.
+fn first_pick(report: &Report, plate: u32) -> String {
+    let made = report.options.iter().rev().find(|o| o.plate == plate).map(|o| o.rotation.clone());
+    made.or_else(|| report.best_trial(plate).map(|t| t.choice.id.clone())).unwrap_or(BASE.into())
+}
+
+/// The options to choose from. Runs from before 0.6 have one list for all plates.
+fn suggestions<'a>(report: &'a Report, made: Option<&'a Options>) -> impl Iterator<Item = &'a Choice> {
+    made.map_or(&report.choices, |o| &o.choices).iter().filter(|c| c.suggested)
+}
+
+/// How much time the best options save, for the list of runs.
+fn gains(report: &Report) -> String {
+    let time = |c: Option<&Choice>, plate: Option<u32>| match plate {
+        Some(p) => c.and_then(|c| c.results.get(&p)?.as_ref().ok().map(|m| m.seconds)),
+        None => c.and_then(|c| engine::totals(&c.results).ok()).map(|m| m.seconds),
+    };
+    let line = |choices: &[Choice], plate| {
+        let best = best_choice(choices, report.base()).and_then(|id| choices.iter().find(|c| c.id == id));
+        Some(format!("{} \u{2192} {}", duration(time(report.base(), plate)?), duration(time(best, plate)?)))
+    };
+    if report.made_together() {
+        return line(&report.choices, None).unwrap_or_default();
+    }
+    let plates: BTreeSet<u32> = report.options.iter().map(|o| o.plate).collect();
+    let last = |plate: u32| report.options.iter().rev().find(|o| o.plate == plate);
+    let lines = plates.into_iter().filter_map(|p| Some(format!("plate {p}: {}", line(&last(p)?.choices, Some(p))?)));
+    lines.collect::<Vec<_>>().join(", ")
+}
+
+/// What to call a saved project. Options for one plate say which.
+fn file_name(run: &Run, choice: &Choice) -> String {
+    let plate = run.info.report.plate_of(&choice.id).map_or(String::new(), |p| format!("-plate{p}"));
+    format!("{}{plate}-{}.3mf", run.name(), choice.name.to_lowercase().replace([' ', '(', ')'], "-"))
+}
+
+/// What is wrong with an option, in a few words, worst first.
+fn problems(m: &Metrics) -> (String, Color32) {
+    let mut list: Vec<String> = m.warnings.iter().map(|w| w.text().to_string()).collect();
+    let color = if list.is_empty() { WARN } else { BAD };
+    if m.loose().is_some() {
+        list.push("may come loose".into());
+    }
+    if m.droops() {
+        list.push(format!("{} over air", area(m.over_air())));
+    }
+    (list.join(", "), color)
+}
+
+/// The tiles under each title: rotations grouped by how they were found. None is the plate as it
+/// stands now, which shares its row with Orca's single suggestion.
+fn tile_rows<'a>(trials: &[&'a Trial]) -> Vec<(String, Vec<Option<&'a Trial>>)> {
+    let mut rows = vec![("As placed now".to_string(), vec![None])];
+    let mut sources: Vec<Source> = Vec::new();
+    for source in trials.iter().map(|t| t.source) {
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    for source in sources {
+        let tiles = trials.iter().filter(|t| t.source == source).map(|t| Some(*t));
+        if source == Source::Slicer {
+            rows[0].0 = "As placed now, and as Orca suggests".into();
+            rows[0].1.extend(tiles);
+        } else {
+            rows.push((source.label(), tiles.collect()));
+        }
+    }
+    rows
+}
+
+/// The one thing to know about a rotation: what is wrong with it, or how firmly it stands.
+fn trial_verdict(m: &Metrics, role: Option<&str>) -> RichText {
+    // Rounded down, so that just under the limit does not read as the limit.
+    let hold = m.hold.first().map_or(String::new(), |h| format!("hold {:.2}", (h.score * 100.0 + 1e-6).floor() / 100.0));
+    let (text, color) = if !m.warnings.is_empty() {
+        (warnings(m), BAD)
+    } else if m.droops() {
+        (format!("{hold}, {} over air", area(m.over_air())), WARN)
+    } else if m.loose().is_some() {
+        (format!("{hold}, may come loose"), if m.hold[0].score < SHAKY { BAD } else { WARN })
+    } else {
+        (hold, GOOD)
+    };
+    RichText::new(role.map_or(text.clone(), |r| format!("{text}, {r}"))).small().color(color)
+}
+
+/// The angles of every part, and the numbers that do not fit in a tile.
+fn trial_details(trial: &Trial) -> String {
+    let mut lines: Vec<String> = match &trial.choice.turns[..] {
+        [_] => vec!["Turn the part in this order: around X, then Y, then Z.".into()],
+        many => many.iter().enumerate().map(|(i, r)| format!("Part {}: {}", i + 1, engine::angles(r))).collect(),
+    };
+    match trial.choice.results.get(&trial.plate) {
+        Some(Ok(m)) => {
+            lines.push(format!("{:.1} g supports, {:.0} mm\u{b2} over air", m.support_g, m.over_air()));
+            lines.extend(m.hold.iter().map(|h| {
+                format!("{}: {:.0} mm tall, {:.0} mm\u{b2} on the bed, hold {:.2}", h.name(), h.height, h.foot, h.score)
+            }));
+        }
+        Some(Err(e)) => lines.push(e.clone()),
+        None => {}
+    }
+    lines.join("\n")
 }
 
 fn warnings(m: &Metrics) -> String {
@@ -990,6 +1342,7 @@ mod tests {
     use crate::air::{Air, Spot};
     use crate::hold::Hold;
     use crate::engine::Tweak;
+    use crate::orient::Rotation;
     use crate::preview::{Builder, Layer};
     use egui::{pos2, Event as Input, PointerButton, Pos2, RawInput, Rect, Shape};
 
@@ -997,13 +1350,15 @@ mod tests {
         ctx: egui::Context,
         app: App,
         texts: Vec<(String, Rect)>,
+        /// Taller than a real window where a test needs what is further down.
+        height: f32,
         _store: tempfile::TempDir,
     }
 
     impl Screen {
         fn frame(&mut self, events: Vec<Input>) {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 900.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, self.height))),
                 events,
                 ..Default::default()
             };
@@ -1037,6 +1392,12 @@ mod tests {
             let pos = self.find(text).unwrap_or_else(|| panic!("{text:?} is not on screen: {:?}", self.texts));
             self.click_at(pos);
         }
+
+        /// The cards are drawn below the pictures, which can have the same title.
+        fn click_card(&mut self, name: &str) {
+            let pos = self.texts.iter().rfind(|t| t.0 == name).expect("no such card").1.center();
+            self.click_at(pos);
+        }
     }
 
     /// One stored run of two plates, with a "Balanced" suggestion that turns plate 1.
@@ -1051,7 +1412,7 @@ mod tests {
             b.finish().save(&store::preview_path(&folder, key)).unwrap();
         }
         let choice = |id: &str, name: &str, hours: f64| Choice {
-            id: id.into(), name: name.into(), suggested: id != BASE, tweaks: vec![], changes: vec![], rotate: vec![], support: Default::default(), own_filament: vec![], sturdy: false,
+            id: id.into(), name: name.into(), suggested: id != BASE, tweaks: vec![], changes: vec![], rotate: vec![], support: Default::default(), own_filament: vec![], sturdy: false, turns: vec![],
             results: [1, 2].map(|p| (p, Ok(Metrics { seconds: hours * 3600.0, ..Default::default() }))).into(),
             previews: [1, 2].map(|p| (p, format!("{id}-{p}"))).into(),
         };
@@ -1065,7 +1426,7 @@ mod tests {
         let run = Run { folder, info };
         std::fs::write(run.project_copy(), b"").unwrap();
         run.save().unwrap();
-        let mut s = Screen { ctx: Default::default(), app: App::with(vec![run], None), texts: vec![], _store: store };
+        let mut s = Screen { ctx: Default::default(), app: App::with(vec![run], None), texts: vec![], height: 900.0, _store: store };
         s.frame(vec![]);
         s.frame(vec![]);
         s
@@ -1086,7 +1447,7 @@ mod tests {
     fn cards_and_plates_change_the_preview() {
         let mut s = screen();
         s.click("helmet");
-        s.click("Current"); // the card, which is drawn before the large preview
+        s.click_card("Current");
         assert_eq!(s.app.choice, BASE);
         s.click("Balanced");
         assert_eq!(s.app.choice, "best");
@@ -1134,12 +1495,198 @@ mod tests {
         // An option that droops is not the one to show first when another does not.
         let mut report = s.app.run.as_ref().unwrap().info.report.clone();
         report.choices[1].id = "balanced".into();
-        assert_eq!(best_choice(&report), "balanced");
+        let best = |r: &Report| best_choice(&r.choices, r.base()).unwrap();
+        assert_eq!(best(&report), "balanced");
         let mut careful = report.choices[1].clone();
         careful.id = "careful".into();
         careful.results = report.choices[0].results.clone();
         report.choices.push(careful);
-        assert_eq!(best_choice(&report), "careful");
+        assert_eq!(best(&report), "careful");
+        assert!(best_choice(&report.choices[..1], report.base()).is_none());
+    }
+
+    /// A run with two rotations of plate 1, one shaky and one sturdy, and no options yet.
+    fn screen_with_rotations() -> Screen {
+        let mut s = screen();
+        s.click("helmet");
+        let report = &mut s.app.run.as_mut().unwrap().info.report;
+        report.choices.truncate(1);
+        for (n, (x, score)) in [(270.0, SHAKY - 0.01), (90.0, 1.4)].into_iter().enumerate() {
+            let hold = vec![Hold { part: "helmet".into(), score, foot: 9.0, height: 67.0 }];
+            let turn = Rotation { item: 0, transform: String::new(), angles: [x, 0.0, 0.0] };
+            let metrics = Metrics { seconds: 5400.0, hold, air: Some(Air::default()), ..Default::default() };
+            let id = format!("rotation{n}a-1");
+            let choice = Choice {
+                id: id.clone(), name: engine::angles(&turn), suggested: false, rotate: vec![1], turns: vec![turn],
+                results: [(1, Ok(metrics))].into(), previews: [(1, "best-1".to_string())].into(), ..report.choices[0].clone()
+            };
+            report.trials.push(Trial { plate: 1, source: Source::Step(90), choice });
+        }
+        report.sturdy_rotations.insert(1, report.trials[1].choice.turns.clone());
+        report.rotations = report.sturdy_rotations.clone();
+        let report = report.clone();
+        s.app.show_first_plate(&report);
+        s.height = 1400.0;
+        s.frame(vec![]);
+        s.frame(vec![]);
+        s
+    }
+
+    #[test]
+    fn every_rotation_tried_is_shown_with_its_verdict() {
+        let s = screen_with_rotations();
+        assert!(s.find("Steps of 90\u{b0} around X and Y").is_some(), "{:?}", s.texts);
+        assert!(s.find("X 270\u{b0} Y 0\u{b0} Z 0\u{b0}").is_some() && s.find("hold 0.49, may come loose").is_some());
+        assert!(s.find("hold 1.40, best rotation").is_some() && s.find("As placed now").is_some());
+        let mut plain = screen();
+        plain.click("helmet");
+        assert!(!plain.texts.iter().any(|t| t.0.starts_with("Rotations tried")), "older runs have none");
+    }
+
+    const SHAKY_TILE: &str = "X 270\u{b0} Y 0\u{b0} Z 0\u{b0}";
+
+    /// Stores options for a rotation of plate 1, as the engine does.
+    fn add_options(s: &mut Screen, rotation: &str, names: &[&str]) {
+        let report = &mut s.app.run.as_mut().unwrap().info.report;
+        let option = |name: &&str| {
+            let id = format!("{rotation}-{}", name.to_lowercase());
+            let metrics = Metrics { seconds: 1800.0, ..Default::default() };
+            Choice { id, name: name.to_string(), suggested: true, results: [(1, Ok(metrics))].into(), ..report.choice(rotation).unwrap().clone() }
+        };
+        let choices = names.iter().map(option).collect();
+        report.options.push(Options { plate: 1, rotation: rotation.into(), choices });
+    }
+
+    #[test]
+    fn a_rotation_can_be_compared_until_another_plate_is_shown() {
+        let mut s = screen_with_rotations();
+        assert_eq!(s.app.choice, "rotation1a-1", "starts with the best one");
+        s.click(SHAKY_TILE);
+        assert_eq!(s.app.choice, "rotation0a-1");
+        assert!(s.find(&format!("{SHAKY_TILE}, rotated")).is_some());
+        assert!(s.texts.iter().any(|t| t.0.starts_with("Plate 1: helmet is 67 mm tall")), "{:?}", s.texts);
+        assert!(s.find("Slice plate 1 to G-code...").is_some());
+        s.click("Plate 2");
+        assert_eq!(s.app.choice, BASE);
+        assert!(!s.texts.iter().any(|t| t.0.starts_with("Rotations tried")), "plate 2 has none");
+        s.click("Plate 1");
+        assert_eq!(s.app.choice, "rotation0a-1", "the pick is remembered");
+    }
+
+    #[test]
+    fn the_preview_stays_in_place_while_the_rotations_scroll() {
+        let mut s = screen_with_rotations();
+        s.height = 700.0;
+        s.frame(vec![]);
+        s.frame(vec![]);
+        let button = "Make options for this rotation";
+        let (title, action) = (s.find("Current").unwrap(), s.find(button).unwrap());
+        let tile = s.find("As placed now").unwrap();
+        for _ in 0..20 {
+            let wheel = Input::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -40.0), modifiers: Default::default() };
+            s.frame(vec![Input::PointerMoved(tile), wheel]);
+        }
+        assert!(s.find("As placed now").is_none_or(|p| p.y < tile.y - 100.0), "the rotations scrolled");
+        assert_eq!((s.find("Current"), s.find(button)), (Some(title), Some(action)));
+    }
+
+    #[test]
+    fn options_appear_only_for_the_rotation_they_were_made_for() {
+        let mut s = screen_with_rotations();
+        assert!(s.find("Balanced").is_none() && s.find("Make options for this rotation").is_some());
+        s.app.pick_rotation("rotation1a-1");
+        add_options(&mut s, "rotation0a-1", &["Careful", "Balanced"]);
+        s.frame(vec![]);
+        assert!(s.find("Balanced").is_none(), "another rotation is picked");
+        s.click(&format!("{SHAKY_TILE} (has options)"));
+        assert_eq!(s.app.choice, "rotation0a-1", "the rotation itself is shown first");
+        assert!(s.find("Balanced").is_some() && s.find("Make options for this rotation").is_none());
+        s.click("Balanced");
+        assert_eq!(s.app.choice, "rotation0a-1-balanced");
+        assert!(s.find("Slice plate 1 to G-code...").is_some());
+        assert!(s.texts.iter().any(|t| t.0.starts_with("Made for plate 1 only.")));
+        s.click_card("Current"); // the options stay
+        assert!(s.app.choice == BASE && s.find("Balanced").is_some());
+        let run = s.app.run.clone().unwrap();
+        let option = run.info.report.choice("rotation0a-1-balanced").unwrap();
+        assert_eq!(file_name(&run, option), "helmet-plate1-balanced.3mf");
+        assert_eq!(gains(&run.info.report), "plate 1: 2h00m \u{2192} 30m");
+    }
+
+    #[test]
+    fn a_rotation_without_better_options_says_so() {
+        let mut s = screen_with_rotations();
+        add_options(&mut s, "rotation1a-1", &[]);
+        s.frame(vec![]);
+        assert!(s.texts.iter().any(|t| t.0.starts_with("Nothing tested was a worthwhile improvement for X 90")), "{:?}", s.texts);
+        assert_eq!(gains(&s.app.run.as_ref().unwrap().info.report), "");
+    }
+
+    #[test]
+    fn finished_options_are_shown_unless_the_user_moved_on() {
+        let done = |s: &mut Screen| {
+            let job = Job::Options { plate: 1, rotation: "rotation1a-1".into() };
+            s.app.work(job, |_, events| events.send(Event::Finished(Ok(String::new()))).unwrap());
+            add_options(s, "rotation1a-1", &["Balanced"]);
+            s.frame(vec![]);
+            s.frame(vec![]);
+        };
+        let mut s = screen_with_rotations();
+        done(&mut s);
+        assert_eq!((s.app.choice.as_str(), s.app.message.is_none()), ("rotation1a-1-balanced", true));
+        let mut s = screen_with_rotations();
+        s.click(SHAKY_TILE);
+        done(&mut s);
+        assert_eq!(s.app.choice, "rotation0a-1");
+        assert!(s.app.message.as_ref().unwrap().1.contains("are ready"));
+    }
+
+    #[test]
+    fn stopping_the_options_keeps_the_run() {
+        let mut s = screen_with_rotations();
+        let stop = |s: &mut Screen, job| {
+            s.app.work(job, |_, events| events.send(Event::Finished(Err("Stopped.".into()))).unwrap());
+            s.frame(vec![]);
+        };
+        stop(&mut s, Job::Options { plate: 1, rotation: "rotation1a-1".into() });
+        assert!(s.app.run.is_some() && s.app.choice == "rotation1a-1");
+        stop(&mut s, Job::Test);
+        assert!(s.app.run.is_none(), "an unfinished test is not kept");
+    }
+
+    #[test]
+    fn older_runs_keep_their_options_for_all_plates() {
+        let mut s = screen();
+        s.click("helmet");
+        assert!(s.find("Totals for:").is_some() && s.find("Slice all plates to G-code...").is_some());
+        s.click_card("Current");
+        assert!(s.app.choice == BASE && s.find("Make options without turning").is_none());
+        let new = screen_with_rotations();
+        assert!(new.find("Totals for:").is_none());
+    }
+
+    #[test]
+    fn tiles_are_grouped_by_how_they_were_found() {
+        let report = screen_with_rotations().app.run.unwrap().info.report;
+        let with = |source| Trial { source, ..report.trials[0].clone() };
+        let trials = [with(Source::Flat), with(Source::Slicer), with(Source::Step(90)), with(Source::Flat)];
+        let rows = tile_rows(&trials.iter().collect::<Vec<_>>());
+        let sizes: Vec<(&str, usize)> = rows.iter().map(|r| (r.0.as_str(), r.1.len())).collect();
+        assert_eq!(sizes, [("As placed now, and as Orca suggests", 2), ("On a flat side", 2), ("Steps of 90\u{b0} around X and Y", 1)]);
+        assert!(rows[0].1[0].is_none());
+        assert_eq!(tile_rows(&[]).len(), 1);
+    }
+
+    #[test]
+    fn a_verdict_names_the_worst_problem() {
+        let m = |score| Metrics { hold: vec![Hold { score, ..Default::default() }], ..Default::default() };
+        let text = |m: &Metrics| trial_verdict(m, None).text().to_string();
+        assert_eq!(text(&m(1.0)), "hold 1.00");
+        assert_eq!(text(&m(0.99)), "hold 0.99, may come loose");
+        assert_eq!(text(&m(0.999)), "hold 0.99, may come loose");
+        assert_eq!(text(&Metrics { air: Some(Air { area: 20.0, ..Default::default() }), ..m(0.99) }), "hold 0.99, 20 mm\u{b2} over air");
+        let hit = Metrics { warnings: vec![crate::gcode::Warning::Collision], ..m(2.0) };
+        assert_eq!(text(&hit), "tool-change collision risk");
     }
 
     #[test]
@@ -1176,21 +1723,22 @@ mod tests {
     }
 
     /// Not a check: draws the window with a stored run, without opening it.
-    /// `RUN=folder PICTURE=out.png CLICK="Careful;Show" cargo test draw_window -- --ignored`
+    /// `RUN=folder PICTURE=out.png HEIGHT=1150 CLICK="Careful;Show" cargo test draw_window -- --ignored`
     #[test]
     #[ignore]
     fn draw_window() {
         let var = |n: &str| std::env::var(n).unwrap();
+        let tall: u32 = std::env::var("HEIGHT").map_or(1150, |h| h.parse().unwrap());
         let folder = PathBuf::from(var("RUN"));
         let info: store::Info = serde_json::from_slice(&std::fs::read(folder.join("run.json")).unwrap()).unwrap();
         let name = info.project.file_stem().unwrap().to_string_lossy().into_owned();
         let app = App::with(vec![Run { folder, info }], None);
-        let mut s = Screen { ctx: Default::default(), app, texts: vec![], _store: tempfile::tempdir().unwrap() };
+        let mut s = Screen { ctx: Default::default(), app, texts: vec![], height: 0.0, _store: tempfile::tempdir().unwrap() };
         load_system_font(&s.ctx);
         let mut textures: HashMap<egui::TextureId, egui::ColorImage> = HashMap::new();
         let mut draw = |s: &mut Screen, events: Vec<Input>| {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 1150.0))), events, ..Default::default()
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, tall as f32))), events, ..Default::default()
             };
             let app = &mut s.app;
             let output = s.ctx.run(input, |ctx| app.draw(ctx));
@@ -1216,7 +1764,7 @@ mod tests {
                     }
                 }
             }
-            paint(s.ctx.tessellate(output.shapes, 1.0), &textures, 1240, 1150)
+            paint(s.ctx.tessellate(output.shapes, 1.0), &textures, 1240, tall)
         };
         draw(&mut s, vec![]);
         draw(&mut s, vec![]);
