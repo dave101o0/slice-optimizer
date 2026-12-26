@@ -1,13 +1,36 @@
 # Orca Optimizer
 
-Finds faster, lower-support settings for a Snapmaker Orca or OrcaSlicer project.
-It slices variations of your project with the slicer already on the computer,
-measures each one, and lets you save the best as a new project. The original file
-is never changed and nothing is sent to the printer.
+![The app with a helmet: how it stands now on the left, the Balanced option lying on its side on the right, and the options below](docs/images/app.png)
 
-Version 0.9.0. None of its suggestions has been printed successfully yet, so look each one
-over in Orca's preview and watch the first layers. See [backlog.md](backlog.md) for what is
-open and [docs/design.md](docs/design.md) for how it works.
+*A helmet as placed, 4h29m, next to the Balanced option, 2h21m. These are the slicer's estimates, not prints.*
+
+## TL;DR
+
+Give it a Snapmaker Orca or OrcaSlicer project. It slices many variations with the slicer already on your computer,
+measures each one, and shows which print faster with fewer supports, and which may fail.
+
+**What it can do**
+
+- **Find a better way up.** It turns the parts around X, Y and Z and slices each rotation.
+- **Find faster settings.** For the rotation you pick, it makes a Careful, a Balanced and an Aggressive option.
+- **Compare in 3D.** Each one is shown next to your current settings, with its time, supports and filament swaps.
+- **Warn about likely failures:** parts that may come loose, plastic printed over air, and tool-change collisions. It never
+  saves a project or G-code with a collision.
+- **Test your own choices:** another support interface filament, no support gap (Z=0) or another layer height.
+- **Save the result** as a new project or as G-code. Past runs are kept, so you can come back to them.
+
+**Why it's useful**
+
+- **It saves trial and error.** By hand, you would turn the part, change a setting, slice, note the time and start over. One
+  run around a single axis does that 23 times.
+- **It compares real slices.** Every time and weight comes from a file your slicer made, not from a rule of thumb.
+- **It shows what a faster print costs you**, such as rougher undersides or a part that holds less firmly.
+- **Your work stays safe.** The original project is never changed, and nothing is sent to the printer or the internet.
+
+**Before you rely on it:** this is version 0.9.0, and none of its suggestions has been printed successfully yet. The warnings
+are estimates too. Look each option over in Orca's preview and watch the first layers.
+
+See [backlog.md](backlog.md) for what is open and [docs/design.md](docs/design.md) for how it works.
 
 ## Use
 

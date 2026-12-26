@@ -2000,7 +2000,7 @@ mod tests {
         let folder = PathBuf::from(var("RUN"));
         let info: store::Info = serde_json::from_slice(&std::fs::read(folder.join("run.json")).unwrap()).unwrap();
         let name = info.project.file_stem().unwrap().to_string_lossy().into_owned();
-        let app = App::with(vec![Run { folder, info }], None);
+        let app = App::with(vec![Run { folder, info }], engine::find_orca());
         let mut s = Screen { ctx: Default::default(), app, texts: vec![], height: 0.0, _store: tempfile::tempdir().unwrap() };
         load_system_font(&s.ctx);
         let mut textures: HashMap<egui::TextureId, egui::ColorImage> = HashMap::new();
