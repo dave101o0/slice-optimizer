@@ -13,7 +13,7 @@ use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
 use crate::engine::{self, Choice, Event, Options, Outcome, Report, Risk, Trial, BASE};
 use crate::gcode::Metrics;
 use crate::hold::SHAKY;
-use crate::orient::Source;
+use crate::orient::{Source, Turning, AXIS_STEP};
 use crate::preview::{self, Camera, Preview, Show};
 use crate::project::Project;
 use crate::store::{self, Run};
@@ -129,6 +129,8 @@ pub struct App {
     plate_icons: BTreeMap<u32, TextureHandle>,
     orca: Option<PathBuf>,
     threads: usize,
+    /// Which rotations the next test tries.
+    turning: Turning,
     busy: Option<Busy>,
     /// The run on screen, which may still be in progress.
     run: Option<Run>,
@@ -170,6 +172,7 @@ impl App {
             plate_icons: BTreeMap::new(),
             orca,
             threads: engine::default_threads(),
+            turning: Turning::default(),
             busy: None,
             run: None,
             runs,
@@ -313,8 +316,8 @@ impl App {
             return self.fail("The selected plates are no longer in this project. Open it again.");
         }
         self.clear_results();
-        let threads = self.threads;
-        self.work(Job::Test, |cancel, events| engine::start(file, plates, orca, threads, cancel, events));
+        let (threads, turning) = (self.threads, self.turning);
+        self.work(Job::Test, |cancel, events| engine::start(file, plates, turning, orca, threads, cancel, events));
     }
 
     fn work(&mut self, job: Job, begin: impl FnOnce(Arc<AtomicBool>, std::sync::mpsc::Sender<Event>)) {
@@ -474,7 +477,7 @@ impl App {
             });
         });
         ui.add_space(4.0);
-        let footer = 92.0;
+        let footer = 116.0;
         egui::ScrollArea::vertical().max_height((ui.available_height() - footer).max(80.0)).show(ui, |ui| {
             for plate in &project.plates {
                 ui.add_enabled_ui(idle, |ui| {
@@ -508,6 +511,7 @@ impl App {
         });
         ui.separator();
         ui.add_enabled_ui(idle, |ui| {
+            self.turning_choice(ui);
             ui.spacing_mut().slider_width = 80.0;
             ui.add(egui::Slider::new(&mut self.threads, 1..=8).text("slices at once"))
                 .on_hover_text("Higher is faster but uses more processor and memory.");
@@ -526,6 +530,16 @@ impl App {
                 }
             });
         }
+    }
+
+    /// Which axis to turn the parts around.
+    fn turning_choice(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Turn around");
+            for turning in Turning::ALL {
+                ui.selectable_value(&mut self.turning, turning, turning.label()).on_hover_text(turning_help(turning));
+            }
+        });
     }
 
     fn past_runs(&mut self, ui: &mut egui::Ui) {
@@ -556,7 +570,7 @@ impl App {
                                 ui.add(egui::Label::new(RichText::new(t).small().weak()).truncate().selectable(false));
                             };
                             small(ui, run.info.created.clone());
-                            small(ui, plate_list(&run.info.plates));
+                            small(ui, tested(&run.info));
                             let gains = gains(&run.info.report);
                             if !gains.is_empty() {
                                 small(ui, gains);
@@ -765,7 +779,7 @@ impl App {
         egui::CollapsingHeader::new(title).id_salt("rotations").default_open(true).show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new("All of these have full support, to compare them fairly. Options leave out support \
                 that is not needed, so there the same rotation can be much faster.").small().weak()).wrap());
-            for (title, tiles) in tile_rows(&trials) {
+            for (title, tiles) in tile_rows(&trials, &run.info.report.top(plate)) {
                 ui.weak(title);
                 for row in tiles.chunks(TILES) {
                     ui.columns(TILES, |columns| {
@@ -956,6 +970,9 @@ impl App {
         egui::ScrollArea::vertical().id_salt("notes").max_height(NOTES_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
             for (worse, text) in engine::hold_notes(choice, base) {
                 ui.colored_label(if worse { BAD } else { WARN }, text);
+            }
+            for text in engine::support_notes(choice) {
+                ui.colored_label(WARN, text);
             }
             for (plate, worse, text) in engine::air_notes(choice, base) {
                 ui.horizontal_wrapped(|ui| {
@@ -1238,6 +1255,8 @@ fn problems(m: &Metrics) -> (String, Color32) {
     let color = if list.is_empty() { WARN } else { BAD };
     if m.loose().is_some() {
         list.push("may come loose".into());
+    } else if m.on_supports().next().is_some() {
+        list.push("stands on supports only".into());
     }
     if m.droops() {
         list.push(format!("{} over air", area(m.over_air())));
@@ -1245,10 +1264,33 @@ fn problems(m: &Metrics) -> (String, Color32) {
     (list.join(", "), color)
 }
 
-/// The tiles under each title: rotations grouped by how they were found. None is the plate as it
-/// stands now, which shares its row with Orca's single suggestion.
-fn tile_rows<'a>(trials: &[&'a Trial]) -> Vec<(String, Vec<Option<&'a Trial>>)> {
+/// What a search does, for the person choosing one.
+fn turning_help(turning: Turning) -> String {
+    match turning {
+        Turning::Around(crate::orient::Axis::Z) => format!(
+            "Slices every {AXIS_STEP}\u{b0} around Z. The part keeps standing the same way, so this changes little about how firmly it stands."),
+        Turning::Around(_) => format!(
+            "Slices every {AXIS_STEP}\u{b0} around {} only, then shows the {} best. A flat side at an angle in between is not tried.",
+            turning.label(), engine::TOP),
+        Turning::Both => "Tilts the part around two axes at once, and lays it on its flat sides. Slices more, and is harder to repeat in Orca.".into(),
+    }
+}
+
+/// What a stored run looked at, in a few words. Older runs do not say which axes.
+fn tested(info: &store::Info) -> String {
+    let around = info.report.turning.map_or(String::new(), |t| format!(", around {}", t.label()));
+    format!("{}{around}", plate_list(&info.plates))
+}
+
+/// The tiles under each title: the `top` rotations, then the rest grouped by how they were found.
+/// None is the plate as it stands now, which shares its row with Orca's single suggestion.
+fn tile_rows<'a>(trials: &[&'a Trial], top: &[&'a Trial]) -> Vec<(String, Vec<Option<&'a Trial>>)> {
     let mut rows = vec![("As placed now".to_string(), vec![None])];
+    if !top.is_empty() {
+        let title = if top.len() == 1 { "The best one".into() } else { format!("The {} best, those with a hold of 1 or more first", top.len()) };
+        rows.push((title, top.iter().map(|t| Some(*t)).collect()));
+    }
+    let trials: Vec<&Trial> = trials.iter().copied().filter(|t| !top.iter().any(|b| b.choice.id == t.choice.id)).collect();
     let mut sources: Vec<Source> = Vec::new();
     for source in trials.iter().map(|t| t.source) {
         if !sources.contains(&source) {
@@ -1261,7 +1303,8 @@ fn tile_rows<'a>(trials: &[&'a Trial]) -> Vec<(String, Vec<Option<&'a Trial>>)> 
             rows[0].0 = "As placed now, and as Orca suggests".into();
             rows[0].1.extend(tiles);
         } else {
-            rows.push((source.label(), tiles.collect()));
+            let rest = if top.is_empty() { "" } else { ", the others" };
+            rows.push((format!("{}{rest}", source.label()), tiles.collect()));
         }
     }
     rows
@@ -1277,6 +1320,8 @@ fn trial_verdict(m: &Metrics, role: Option<&str>) -> RichText {
         (format!("{hold}, {} over air", area(m.over_air())), WARN)
     } else if m.loose().is_some() {
         (format!("{hold}, may come loose"), if m.hold[0].score < SHAKY { BAD } else { WARN })
+    } else if m.on_supports().next().is_some() {
+        (format!("{hold}, on supports only"), WARN)
     } else {
         (hold, GOOD)
     };
@@ -1474,7 +1519,7 @@ mod tests {
                 let m = m.as_mut().unwrap();
                 m.air = Some(air);
                 let score = if droops && *plate == 1 { 0.25 } else { 1.4 };
-                m.hold = vec![Hold { part: "helmet.stl id:3 copy 0".into(), score, foot: 39.0, height: 54.8 }];
+                m.hold = vec![Hold { part: "helmet.stl id:3 copy 0".into(), score, foot: 39.0, height: 54.8, own: None }];
             }
             if droops {
                 let set = |key: &str| vec![(key.to_string(), "0".to_string())];
@@ -1512,7 +1557,7 @@ mod tests {
         let report = &mut s.app.run.as_mut().unwrap().info.report;
         report.choices.truncate(1);
         for (n, (x, score)) in [(270.0, SHAKY - 0.01), (90.0, 1.4)].into_iter().enumerate() {
-            let hold = vec![Hold { part: "helmet".into(), score, foot: 9.0, height: 67.0 }];
+            let hold = vec![Hold { part: "helmet".into(), score, foot: 19.0, height: 67.0, own: None }];
             let turn = Rotation { item: 0, transform: String::new(), angles: [x, 0.0, 0.0] };
             let metrics = Metrics { seconds: 5400.0, hold, air: Some(Air::default()), ..Default::default() };
             let id = format!("rotation{n}a-1");
@@ -1670,17 +1715,70 @@ mod tests {
         let report = screen_with_rotations().app.run.unwrap().info.report;
         let with = |source| Trial { source, ..report.trials[0].clone() };
         let trials = [with(Source::Flat), with(Source::Slicer), with(Source::Step(90)), with(Source::Flat)];
-        let rows = tile_rows(&trials.iter().collect::<Vec<_>>());
+        let rows = tile_rows(&trials.iter().collect::<Vec<_>>(), &[]);
         let sizes: Vec<(&str, usize)> = rows.iter().map(|r| (r.0.as_str(), r.1.len())).collect();
         assert_eq!(sizes, [("As placed now, and as Orca suggests", 2), ("On a flat side", 2), ("Steps of 90\u{b0} around X and Y", 1)]);
         assert!(rows[0].1[0].is_none());
-        assert_eq!(tile_rows(&[]).len(), 1);
+        assert_eq!(tile_rows(&[], &[]).len(), 1);
+    }
+
+    #[test]
+    fn the_best_around_one_axis_come_first() {
+        use crate::orient::Axis;
+        let mut s = screen_with_rotations();
+        let report = &mut s.app.run.as_mut().unwrap().info.report;
+        report.turning = Some(Turning::Around(Axis::X));
+        for t in &mut report.trials {
+            t.source = Source::Around(Axis::X);
+        }
+        let trials: Vec<&Trial> = report.trials.iter().collect();
+        let rows = tile_rows(&trials, &report.top(1));
+        let ids: Vec<(&str, Vec<&str>)> = rows[1..].iter()
+            .map(|r| (r.0.as_str(), r.1.iter().map(|t| t.unwrap().choice.id.as_str()).collect())).collect();
+        assert_eq!(ids, [("The best one", vec!["rotation1a-1"]), ("Steps of 15\u{b0} around X, the others", vec!["rotation0a-1"])]);
+        s.frame(vec![]);
+        assert!(s.find("The best one").is_some() && s.find(SHAKY_TILE).is_some(), "{:?}", s.texts);
+    }
+
+    /// The least that opens as a project: one plate with one part.
+    fn small_project() -> Project {
+        use std::io::Write;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("small.3mf");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let plates = r#"<config><object id="1"/><plate><metadata key="plater_id" value="1"/><model_instance>
+            <metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate></config>"#;
+        for (name, text) in [("Metadata/project_settings.config", "{}"), ("Metadata/model_settings.config", plates)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        Project::load(&path).unwrap()
+    }
+
+    #[test]
+    fn the_axis_can_be_picked_and_is_shown_with_the_run() {
+        let mut s = screen();
+        s.click("helmet");
+        s.app.project = Some(small_project());
+        s.click("Plates");
+        assert_eq!(s.app.turning, Turning::default(), "one axis unless asked");
+        for turning in Turning::ALL {
+            s.click(turning.label());
+            assert_eq!(s.app.turning, turning);
+        }
+        let info = |turning| store::Info { project: PathBuf::new(), created: String::new(), plates: vec![1], report: Report { turning, ..Default::default() } };
+        assert_eq!(tested(&info(None)), "plate 1");
+        assert_eq!(tested(&info(Some(Turning::Both))), "plate 1, around X and Y");
     }
 
     #[test]
     fn a_verdict_names_the_worst_problem() {
-        let m = |score| Metrics { hold: vec![Hold { score, ..Default::default() }], ..Default::default() };
+        let m = |score| Metrics { hold: vec![Hold { score, foot: 50.0, ..Default::default() }], ..Default::default() };
         let text = |m: &Metrics| trial_verdict(m, None).text().to_string();
+        let stilts = Metrics { hold: vec![Hold { score: 1.2, foot: 3.0, own: Some(0.1), ..Default::default() }], ..Default::default() };
+        assert_eq!(text(&stilts), "hold 1.20, on supports only");
+        assert_eq!(problems(&stilts).0, "stands on supports only");
         assert_eq!(text(&m(1.0)), "hold 1.00");
         assert_eq!(text(&m(0.99)), "hold 0.99, may come loose");
         assert_eq!(text(&m(0.999)), "hold 0.99, may come loose");

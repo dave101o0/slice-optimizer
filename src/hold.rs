@@ -30,6 +30,9 @@ pub struct Hold {
     /// Area of the part itself on the bed, in mm2.
     pub foot: f64,
     pub height: f64,
+    /// What the score would be without its supports. None in runs from before 0.7.
+    #[serde(default)]
+    pub own: Option<f64>,
 }
 
 /// Contact with whatever holds a part: position and weight in mm2.
@@ -104,9 +107,10 @@ impl Meter {
             .map(|(number, p)| {
                 let part = names.iter().find(|n| *n.1 == number).map_or(String::new(), |n| n.0.to_string());
                 let foot = p.foot.iter().map(|c| c.1).sum();
+                let own = Some(firmness(&p.foot, p.top));
                 let contacts: Vec<Contact> =
                     p.foot.into_iter().chain(p.rest.into_iter().map(|(at, w)| (at, w * SUPPORT_SHARE))).collect();
-                Hold { part, score: firmness(&contacts, p.top), foot, height: p.top }
+                Hold { part, score: firmness(&contacts, p.top), foot, height: p.top, own }
             })
             .collect();
         list.sort_by(|a, b| a.score.total_cmp(&b.score));
@@ -132,9 +136,15 @@ impl Hold {
     pub fn name(&self) -> &str {
         self.part.split(" id:").next().unwrap_or("")
     }
+
+    /// Whether it stands on supports alone, so that its score rests on a guess. A small, low part
+    /// can have a tiny foot and still stand well on it.
+    pub fn on_supports(&self) -> bool {
+        self.foot < FOOT && self.own.is_none_or(|own| own < STURDY)
+    }
 }
 
-/// A part with less of its own on the bed than this, in mm2, stands on its supports alone.
+/// A part with less of its own on the bed than this, in mm2, relies on its supports.
 const FOOT: f64 = 10.0;
 
 /// From 0 when everything is sturdy to 1 when nothing is held at all. How well supports hold is
@@ -169,6 +179,28 @@ mod tests {
         assert!(tower(10.0, 50.0).score > 3.0 * tower(5.0, 50.0).score);
         assert!((tower(10.0, 50.0).score / tower(10.0, 100.0).score - 2.0).abs() < 1e-6);
         assert!(tower(3.0, 55.0).score < SHAKY && tower(20.0, 50.0).score > STURDY);
+    }
+
+    #[test]
+    fn a_part_on_supports_alone_is_recognised() {
+        let part = |foot, own| Hold { score: 2.0, foot, own, ..Default::default() }.on_supports();
+        assert!(part(FOOT - 0.01, Some(0.1)) && !part(FOOT, Some(0.1)) && !part(FOOT + 0.01, Some(0.1)));
+        assert!(part(1.0, Some(STURDY - 0.01)) && !part(1.0, Some(STURDY)), "a low part can stand on a tiny foot");
+        assert!(part(1.0, None) && !part(50.0, None), "runs from before the score of the foot was kept");
+        // The same 3 x 3 mm foot under a tall and a low part.
+        assert!(tower(3.0, 55.0).on_supports() && !tower(3.0, 1.0).on_supports());
+        let old: Hold = serde_json::from_str(r#"{"part":"a","score":1.5,"foot":2.0,"height":50.0}"#).unwrap();
+        assert!(old.own.is_none() && old.on_supports());
+    }
+
+    #[test]
+    fn supports_do_not_count_in_the_score_of_the_foot() {
+        let mut m = Meter::default();
+        slab(&mut m, false, 1, 1, 3.0, 0.2);
+        slab(&mut m, true, 1, 20, 30.0, 4.0);
+        slab(&mut m, false, 1, 21, 30.0, 4.2);
+        let h = m.finish(&HashMap::new()).remove(0);
+        assert!((h.own.unwrap() - tower(3.0, 4.2).score).abs() < 1e-9 && h.own.unwrap() < h.score);
     }
 
     #[test]

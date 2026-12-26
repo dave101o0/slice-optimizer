@@ -35,3 +35,9 @@ The rows for 2026-12-25 were written at the end of that day, from the conversati
 | D27 | 2026-12-25 | Pin the preview together with the options, warnings and buttons, and leave the pictures off the option cards | The user wants to see the preview from anywhere in the list. Options above the list would be out of sight | Agent | Active |
 | D28 | 2026-12-26 | Keep every `.exe` off GitHub, and ignore them all in Git | User request. They can be built from the source | User | Active |
 | D29 | 2026-12-26 | Keep every `.gcode` file off GitHub, and ignore them all in Git, with the zip that holds the failed print | User request for the G-code. The agent added the zip because it has G-code inside | User | Active |
+| D30 | 2026-12-26 | Let the user pick one axis, slice every 15° around it, and put the 5 best on top | User request | User | Active |
+| D31 | 2026-12-26 | Keep turning around X and Y together as a choice, and make X alone the default | The user doubts two axes help, but wants to keep the option. X is the axis they asked about | User, default by agent | Active |
+| D32 | 2026-12-26 | Around one axis, slice all 23 angles and rank them by what was measured | There are few enough, so nothing is dropped on an estimate from the shape | Agent | Active |
+| D33 | 2026-12-26 | Around one axis, change nothing else: no turn around Z, no flat sides, no suggestion from Orca | Each needs a second axis | Agent | Active |
+| D34 | 2026-12-26 | Mark parts that stand on supports alone and never call them sturdy, but leave the order as it is | 4 of the 5 best around X did, and their score rests on a guess. Changing what is picked is left to the user | Agent | Active |
+| D35 | 2026-12-26 | Stop slicing after Windows crashed, until the user agrees | It crashed during a run. Another crash could cost unsaved work, and drive G: needs repair | Agent | Active |

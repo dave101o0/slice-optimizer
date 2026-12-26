@@ -12,11 +12,14 @@ been sliced.
 ```mermaid
 flowchart TD
     P[Project .3mf] --> B[Slice the current settings 3 times]
-    B --> R[Score every way up from the mesh]
+    B --> A[One axis: slice every 15° around it]
+    A --> M
+    B --> R[Two axes: score every way up from the mesh]
     R --> S[Slice the 5 best of each step size, 5 flat sides and Orca's own]
     S --> M[Combine each part's best way up, slice again]
-    M --> Z[Turn the best ones around Z, slice again]
-    Z --> U{User picks a rotation}
+    M --> Z[Two axes: turn the best ones around Z, slice again]
+    M --> U{User picks a rotation}
+    Z --> U
     U --> L[In that rotation, slice every setting on its own]
     L --> C[Combine settings: Careful, Balanced, Aggressive]
     C --> F[Add support where something droops or is loose]
@@ -77,7 +80,9 @@ contact area to tipping over its weakest side, divided by the part's height.
 - Support contact counts for 2%, because it is made to break off.
 - Brims don't count. In the failed print the brim stayed on the bed and the part tore away from it.
 - A part with less than 10 mm² of its own on the bed relies on supports alone. That counts against it a little, even
-  with a good score. It turned out too little to change plate 3, see [backlog.md](../backlog.md).
+  with a good score. It turned out too little to change plate 3, see [backlog.md](../backlog.md). Since 0.7 such a part is
+  marked **on supports only** and is never called sturdy, unless its small foot scores 1.0 by itself, as for a low part.
+  The warning doesn't change which rotation is picked.
 
 **How far to trust it:** the scale rests on one failed print, and the 2% is a guess. Lying the helmet on its side came
 first at every weight tried from 0 to 30%, but the order below that changed. It can't see a dirty bed, a wrong
@@ -112,6 +117,25 @@ most swaps, and holds no better than the print that failed. Turning the best two
 at most.
 
 ## Which way up
+
+The user picks what to turn around before a run (`Turning`): **X**, **Y** or **Z** alone, or **X and Y** together. X is
+the default. The user doesn't think much of turning around two axes, but wanted to keep it.
+
+### Around one axis
+
+Every 15° (`AXIS_STEP`) is sliced, so 23 rotations. That is few enough to measure them all, so none is dropped because of
+an estimate. Only that axis changes: the part isn't turned around Z to save room, isn't laid on a flat side, and Orca's
+own suggestion is left out, because all of these need a second axis. With several parts, all turn by the same angle, and
+then `mix` combines the best angle of each.
+
+`rank` picks the 5 best (`TOP`) from the measured results: those with a hold of 1.15 or more first, then 1.0, then 0.5,
+and within each by `score`. A rotation is left out if it has a new problem, prints more over air than now, or has a hold
+under 0.5. So there can be fewer than 5, and the ones below 1.0 keep their warning.
+
+The angles count from how the part stands in the project. A flat side between two steps is missed. Around Z the part keeps
+standing the same way, so hold hardly changes.
+
+### Around X and Y together
 
 Orca's auto-orient gives one answer and doesn't say how well the part will stand. The app scores several hundred
 directions from the mesh in about half a second: around X and Y in steps of 90°, 45°, 30° and 15° (`STEPS`), and every
@@ -194,6 +218,21 @@ Version 0.6.0 makes options for one plate in one rotation. On the best sturdy ro
 | Plate 4, hold | 5.3 | 5.3 | 5.3 | 5.3 | 3.1 |
 
 For plate 1 the rotations took about 3 minutes, and its options a little over 1 more.
+
+Version 0.7.0 turned plate 1 around X alone. The project had changed by then: the helmet stood 14.5° from the way up that
+failed. The 5 best of 23, with full support:
+
+| Around X | Time | Swaps | Own foot | Hold | |
+|---|---|---|---|---|---|
+| *As placed, own settings* | 2h05m | 78 | 4 mm² | 0.15 | 34 mm² over air |
+| 345° | 3h54m | 274 | 3 mm² | 1.19 | On supports only |
+| 180° | 4h38m | 302 | 9 mm² | 1.63 | On supports only |
+| 165° | 5h12m | 364 | 7 mm² | 1.18 | On supports only |
+| 195° | 5h01m | 316 | 0 mm² | 1.09 | On supports only |
+| 15° | 3h28m | 236 | 43 mm² | 0.75 | The way up that failed, now with full support |
+
+No angle around X gives this helmet both a foot of its own and a hold of 1.0. Lying on its side does, and that takes a
+turn around Y.
 
 ## Things to know about Orca
 

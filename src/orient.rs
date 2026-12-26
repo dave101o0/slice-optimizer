@@ -23,6 +23,44 @@ pub struct Rotation {
     pub angles: Vec3,
 }
 
+/// An axis of the plate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+/// Which rotations a run tries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Turning {
+    /// All the way round one axis, in steps of `AXIS_STEP`.
+    Around(Axis),
+    /// Around X and Y together, in each of `STEPS`, and onto every flat side.
+    Both,
+}
+
+impl Default for Turning {
+    /// One axis is easy to repeat in Orca, and the user prefers it over two.
+    fn default() -> Self {
+        Turning::Around(Axis::X)
+    }
+}
+
+impl Turning {
+    pub const ALL: [Turning; 4] =
+        [Turning::Around(Axis::X), Turning::Around(Axis::Y), Turning::Around(Axis::Z), Turning::Both];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Turning::Around(Axis::X) => "X",
+            Turning::Around(Axis::Y) => "Y",
+            Turning::Around(Axis::Z) => "Z",
+            Turning::Both => "X and Y",
+        }
+    }
+}
+
 /// How a rotation was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
@@ -30,6 +68,8 @@ pub enum Source {
     Flat,
     /// Turned around X and Y in steps of this many degrees.
     Step(usize),
+    /// Turned around this axis only, in steps of `AXIS_STEP`.
+    Around(Axis),
     /// The slicer's auto-orient.
     Slicer,
     /// The best way up of each part on the plate, together.
@@ -43,6 +83,7 @@ impl Source {
         match self {
             Source::Flat => "On a flat side".into(),
             Source::Step(degrees) => format!("Steps of {degrees}\u{b0} around X and Y"),
+            Source::Around(axis) => format!("Steps of {AXIS_STEP}\u{b0} around {}", Turning::Around(axis).label()),
             Source::Slicer => "Orca's own suggestion".into(),
             Source::Mixed => "The best way up of each part together".into(),
             Source::AroundZ => "The best ones, turned around Z".into(),
@@ -98,6 +139,10 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
 pub const STEPS: [usize; 4] = [90, 45, 30, 15];
 /// How many ways up to slice for each of `STEPS`, and for the flat sides.
 pub const PER_SOURCE: usize = 5;
+/// Degrees between the turns around a single axis. The user asked for 15.
+pub const AXIS_STEP: usize = 15;
+/// How many turns that gives, without the part as it is.
+pub const AXIS_TURNS: usize = 360 / AXIS_STEP - 1;
 /// Degrees between turns around Z that are tried for the least room.
 const Z_STEP: usize = 15;
 /// Ways up from the same source are at least this many degrees apart.
@@ -242,22 +287,64 @@ fn most_promising<'a>(all: &'a [Stance], cost: &dyn Fn(&Stance) -> f64, taken: &
     }
 }
 
+/// What the part as it is costs, to compare other stances with.
+struct Scale {
+    support: f64,
+    height: f64,
+}
+
+impl Scale {
+    /// Some allowance in mm3, or parts without any support now would never be turned.
+    const SPARE: f64 = 500.0;
+
+    fn new(now: &Stance) -> Self {
+        Self { support: now.support + Self::SPARE, height: now.height.max(0.1) }
+    }
+
+    /// Time and support, from the mesh alone. 1.0 is the part as it is.
+    fn cost(&self, s: &Stance) -> f64 {
+        0.6 * (s.support + Self::SPARE) / self.support + 0.4 * s.height / self.height
+    }
+}
+
+/// The support threshold angle to use for a setting, which can be 0 for automatic.
+fn overhang_limit(setting: f64) -> f64 {
+    if setting > 0.0 { setting.min(80.0) } else { 30.0 }
+}
+
+const AS_IS: Vec3 = [0.0, 0.0, 1.0];
+
+/// The part turned around one axis and nothing else: `AXIS_TURNS` placements, in order, each with
+/// its estimated cost. All of them are returned, because there are few enough to slice.
+/// None for a part without a mesh, which stays as it is.
+pub fn around(part: &Part, axis: Axis, overhang: f64) -> Vec<(Option<Rotation>, f64)> {
+    let faces = faces(part);
+    if faces.is_empty() {
+        return vec![(None, 1.0); AXIS_TURNS];
+    }
+    let overhang = overhang_limit(overhang);
+    let scale = Scale::new(&stand(&faces, AS_IS, overhang));
+    (1..=AXIS_TURNS)
+        .map(|n| {
+            let mut angles = [0.0; 3];
+            angles[axis as usize] = (n * AXIS_STEP) as f64;
+            (Some(place(part, angles)), scale.cost(&stand(&faces, turn(angles)[2], overhang)))
+        })
+        .collect()
+}
+
 /// The most promising ways up from each source: the flat sides, then each of `STEPS`.
 /// `overhang` is the support threshold angle. Straight up means leaving the part as it is, which
 /// competes with the flat sides only.
 /// The number is what each costs in time and support, compared with 1.0 for the part as it is.
 pub fn stances(part: &Part, overhang: f64) -> Vec<(Source, Vec<(Vec3, f64)>)> {
-    const AS_IS: Vec3 = [0.0, 0.0, 1.0];
     let faces = faces(part);
     if faces.is_empty() {
         return vec![];
     }
-    let overhang = if overhang > 0.0 { overhang.min(80.0) } else { 30.0 };
-    let now = stand(&faces, AS_IS, overhang);
-    // Some allowance, or parts without any support now would never be turned.
-    let spare = 500.0;
-    let (support, height) = (now.support + spare, now.height.max(0.1));
-    let cost = |s: &Stance| 0.6 * (s.support + spare) / support + 0.4 * s.height / height;
+    let overhang = overhang_limit(overhang);
+    let scale = Scale::new(&stand(&faces, AS_IS, overhang));
+    let cost = |s: &Stance| scale.cost(s);
 
     let sides = flat_sides(&faces).into_iter().chain([AS_IS]).collect();
     let sources = [(Source::Flat, sides)].into_iter().chain(STEPS.map(|step| (Source::Step(step), grid(step))));
@@ -494,6 +581,48 @@ mod tests {
             let r = rotate(&part, [0.0, -1.0, 0.0]).unwrap();
             assert_eq!((r.angles[0].round(), r.angles[1].round()), (270.0, 0.0));
         }
+    }
+
+    #[test]
+    fn one_axis_leaves_the_others_alone() {
+        let mut part = block([40.0, 30.0, 10.0], [0.2, 0.3, 0.9]);
+        for mirrored in [false, true] {
+            if mirrored {
+                part.transform[0] = part.transform[0].map(|v| -v);
+            }
+            for (i, axis) in [Axis::X, Axis::Y, Axis::Z].into_iter().enumerate() {
+                let turns: Vec<Rotation> = around(&part, axis, 35.0).into_iter().map(|t| t.0.unwrap()).collect();
+                assert_eq!(turns.len(), AXIS_TURNS);
+                for (n, r) in turns.iter().enumerate() {
+                    let mut angles = [0.0; 3];
+                    angles[i] = ((n + 1) * AXIS_STEP) as f64;
+                    assert_eq!(r.angles, angles, "{axis:?}");
+                    // Rests on the bed, and what lies along the axis did not move.
+                    let t: Vec<f64> = r.transform.split(' ').map(|v| v.parse().unwrap()).collect();
+                    let m = [0, 1, 2, 3].map(|row| [t[row * 3], t[row * 3 + 1], t[row * 3 + 2]]);
+                    assert!(range(&part, &m, 2).0.abs() < 1e-6);
+                    assert!((0..3).all(|row| (m[row][i] - part.transform[row][i]).abs() < 1e-6), "{axis:?}");
+                }
+            }
+        }
+        assert_eq!(AXIS_TURNS * AXIS_STEP, 360 - AXIS_STEP, "a whole turn is the part as it is");
+    }
+
+    #[test]
+    fn turning_around_one_axis_costs_what_the_way_up_costs() {
+        let flat = block([40.0, 30.0, 10.0], AS_IS);
+        let cost = |axis, degrees: usize| around(&flat, axis, 35.0)[degrees / AXIS_STEP - 1].1;
+        assert!(cost(Axis::X, 90) > 1.0 && cost(Axis::Y, 90) > cost(Axis::X, 90), "stood on ever smaller sides");
+        assert!((cost(Axis::X, 180) - 1.0).abs() < 1e-6, "upside down, a box is the same");
+        assert!(around(&flat, Axis::Z, 35.0).iter().all(|t| (t.1 - 1.0).abs() < 1e-6), "Z never changes the way up");
+        assert!(cost(Axis::X, 15) > cost(Axis::X, 180), "leaning needs support");
+    }
+
+    #[test]
+    fn a_part_without_a_mesh_stays_as_it_is_around_any_axis() {
+        let part = Part { vertices: vec![], triangles: vec![], ..block([1.0, 1.0, 1.0], AS_IS) };
+        let turns = around(&part, Axis::X, 0.0);
+        assert!(turns.len() == AXIS_TURNS && turns.iter().all(|t| *t == (None, 1.0)));
     }
 
     #[test]

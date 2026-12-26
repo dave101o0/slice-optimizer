@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::air::{Air, MIN_AREA};
 use crate::gcode::{self, Metrics, Warning};
 use crate::hold::{as_firm_as, firm_enough, shakiness, Hold, SHAKY, STURDY};
-use crate::orient::{self, Rotation, Source, PER_SOURCE, STEPS};
+use crate::orient::{self, Rotation, Source, Turning, AXIS_TURNS, PER_SOURCE, STEPS};
 use crate::project::{Changes, Part, PlateChanges, Project};
 use crate::store::{self, Info, Run};
 
@@ -24,8 +24,8 @@ const REPEATS: usize = 3;
 const MIN_GAIN: f64 = 0.01;
 /// Extra turns around Z for the best ways up, in degrees. Half a turn gives the same layer lines.
 const Z_TURNS: [f64; 5] = [30.0, 60.0, 90.0, 120.0, 150.0];
-/// Slices expected per plate for the rotations, for the progress bar until the real number is known.
-const EXPECTED: usize = 40;
+/// How many of the rotations around one axis are named as the best.
+pub const TOP: usize = 5;
 /// How much a shaky plate counts against the Aggressive option: a plate which is not held at
 /// all has to be 30% better than a sturdy one. This is the balance between swaps, time and
 /// stability. The other options want every part sturdy, and only settle for less when no way
@@ -92,6 +92,11 @@ impl Choice {
     }
 }
 
+/// Whether a part of this rotation stands on supports alone.
+fn stilted(trial: &Trial) -> bool {
+    trial.choice.results.values().flatten().any(|m| m.on_supports().next().is_some())
+}
+
 /// One rotation of one plate that was sliced, whether or not it was any good.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Trial {
@@ -136,6 +141,9 @@ pub struct Report {
     pub spread: BTreeMap<u32, f64>,
     #[serde(default)]
     pub options: Vec<Options>,
+    /// Which rotations were tried. None in runs from before 0.7, which all turned around X and Y.
+    #[serde(default)]
+    pub turning: Option<Turning>,
 }
 
 impl Report {
@@ -170,10 +178,24 @@ impl Report {
         self.trials.iter().find(|t| t.plate == plate && t.choice.turns == *best)
     }
 
+    /// The best rotations of a plate that was turned around one axis, best first. There are fewer
+    /// than `TOP` when the rest have a new problem or stand too loosely. Empty for other runs,
+    /// which show their best for each step size instead.
+    pub fn top(&self, plate: u32) -> Vec<&Trial> {
+        let base = self.base().and_then(|b| b.results.get(&plate)?.as_ref().ok());
+        let (Some(Turning::Around(_)), Some(base)) = (self.turning, base) else { return vec![] };
+        let ranked = |t: &'_ Trial| rank(t.choice.results.get(&plate)?.as_ref().ok()?, base);
+        let mut list: Vec<_> = self.trials.iter().filter(|t| t.plate == plate).filter_map(|t| Some((ranked(t)?, t))).collect();
+        list.sort_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)));
+        list.into_iter().take(TOP).map(|(_, t)| t).collect()
+    }
+
     /// What a rotation is used for: the sturdiest good one, the quickest, or neither.
     pub fn role(&self, trial: &Trial) -> Option<&'static str> {
         let is = |best: &BTreeMap<u32, Vec<Rotation>>| best.get(&trial.plate) == Some(&trial.choice.turns);
         match (is(&self.sturdy_rotations), is(&self.rotations)) {
+            // Sturdy only by a guess, so do not call it that.
+            (true, _) if stilted(trial) => Some("best of those tried"),
             (true, true) => Some("best rotation"),
             (true, false) => Some("best sturdy rotation"),
             (false, true) => Some("quickest rotation"),
@@ -277,6 +299,23 @@ pub fn hold_notes(choice: &Choice, base: &Choice) -> Vec<(bool, String)> {
                 if name.is_empty() { "a part" } else { name }, h.height, h.foot,
             );
             Some((worse, text))
+        })
+        .collect()
+}
+
+/// Parts of a choice that stand on supports alone. Their score can look good, but nothing has
+/// shown yet how well supports hold. Left out where `hold_notes` already warns.
+pub fn support_notes(choice: &Choice) -> Vec<String> {
+    let measured = choice.results.iter().filter_map(|(plate, o)| Some((plate, o.as_ref().ok()?)));
+    measured
+        .flat_map(|(plate, m)| m.on_supports().map(move |h| (plate, h)))
+        .map(|(plate, h)| {
+            let name = if h.name().is_empty() { "a part" } else { h.name() };
+            format!(
+                "Plate {plate}: {name} is {:.0} mm tall and stands on its supports alone, with {:.0} mm\u{b2} of its own on the bed. \
+                 Its hold of {:.1} is a guess, because no print has shown how well supports hold.",
+                h.height, h.foot, h.score,
+            )
         })
         .collect()
 }
@@ -846,24 +885,30 @@ impl<'a> Runner<'a> {
 
     /// Slice many rotations of each plate, and keep the quickest and the sturdiest. `show` runs
     /// after each round. Returns the plates that could not be tested.
-    fn find_rotations(&mut self, base: &Measured, fix: &Changes, mut show: impl FnMut(&Self)) -> Result<Vec<u32>, String> {
+    fn find_rotations(
+        &mut self, turning: Turning, base: &Measured, fix: &Changes, mut show: impl FnMut(&Self),
+    ) -> Result<Vec<u32>, String> {
         let bases: BTreeMap<u32, &Metrics> =
             base.results.iter().filter_map(|(p, o)| Some((*p, o.as_ref().ok()?))).collect();
-        let (tries, unknown) = self.candidates(bases.keys().copied().collect())?;
-        self.try_rotations(separate_sets(&tries), fix)?;
+        let (tries, unknown) = self.candidates(turning, bases.keys().copied().collect())?;
+        let slots = slots(turning);
+        self.try_rotations(separate_sets(&tries, &slots), fix)?;
         self.keep_best(&bases);
         show(self);
-        self.try_rotations(self.mixed_sets(&tries, &bases), fix)?;
+        self.try_rotations(self.mixed_sets(&tries, &bases, slots.len()), fix)?;
         self.keep_best(&bases);
         show(self);
-        self.try_rotations(self.spun_sets()?, fix)?;
-        self.keep_best(&bases);
-        show(self);
+        // Someone who picked one axis does not want a second one.
+        if turning == Turning::Both {
+            self.try_rotations(self.spun_sets()?, fix)?;
+            self.keep_best(&bases);
+            show(self);
+        }
         Ok(unknown)
     }
 
     /// The rotations worth slicing for every part of these plates, and the plates that failed.
-    fn candidates(&mut self, plates: Vec<u32>) -> Result<(BTreeMap<u32, Vec<Tries>>, Vec<u32>), String> {
+    fn candidates(&mut self, turning: Turning, plates: Vec<u32>) -> Result<(BTreeMap<u32, Vec<Tries>>, Vec<u32>), String> {
         let (orca, cancel, project) = (self.orca, self.cancel, self.project);
         let work = tempfile::Builder::new().prefix("orca_opt_").tempdir().map_err(|e| e.to_string())?;
         let file = work.path().join("p.3mf");
@@ -874,6 +919,10 @@ impl<'a> Runner<'a> {
             plates, self.threads, cancel,
             |plate| -> Result<Vec<Tries>, String> {
                 let parts = project.parts(*plate)?;
+                if let Turning::Around(axis) = turning {
+                    let tries = |part: &Part| Tries { name: part.name.clone(), turns: orient::around(part, axis, angle) };
+                    return Ok(parts.iter().map(tries).collect());
+                }
                 let sliced = slice(orca, &file, *plate, true, cancel)?;
                 let directions = orient::read_directions(&sliced.log);
                 let reported = directions.len() == parts.len();
@@ -900,11 +949,11 @@ impl<'a> Runner<'a> {
     }
 
     /// Parts rarely all stand well in the same attempt, so combine the best way up of each.
-    fn mixed_sets(&self, tries: &BTreeMap<u32, Vec<Tries>>, bases: &BTreeMap<u32, &Metrics>) -> Vec<TurnSet> {
+    fn mixed_sets(&self, tries: &BTreeMap<u32, Vec<Tries>>, bases: &BTreeMap<u32, &Metrics>, slots: usize) -> Vec<TurnSet> {
         let mut mixed: Vec<BTreeMap<u32, Vec<Rotation>>> = vec![BTreeMap::new(); 2];
         for (plate, parts) in tries.iter().filter(|(_, parts)| parts.len() > 1) {
             let done: Vec<&Trial> = self.trials.iter().filter(|t| t.plate == *plate).collect();
-            let results: Vec<Vec<Hold>> = (0..slots().len())
+            let results: Vec<Vec<Hold>> = (0..slots)
                 .map(|slot| {
                     let turns = plate_turns(parts, slot);
                     let same = done.iter().find(|t| t.choice.turns == turns);
@@ -990,9 +1039,18 @@ impl<'a> Runner<'a> {
 type TurnSet = (Source, BTreeMap<u32, Vec<Rotation>>);
 
 /// Where each way up in `Tries::turns` comes from, in that order.
-fn slots() -> Vec<Source> {
+fn slots(turning: Turning) -> Vec<Source> {
+    if let Turning::Around(axis) = turning {
+        return vec![Source::Around(axis); AXIS_TURNS];
+    }
     let found = [Source::Flat].into_iter().chain(STEPS.map(Source::Step));
     found.flat_map(|s| [s; PER_SOURCE]).chain([Source::Slicer]).collect()
+}
+
+/// Slices expected per plate, for the progress bar until the real number is known.
+fn expected(turning: Turning) -> usize {
+    let spun = if turning == Turning::Both { Z_TURNS.len() * 2 } else { 0 };
+    REPEATS + 1 + slots(turning).len() + spun
 }
 
 /// A part's ways up in the order of `slots`, so those of several parts can be tried together.
@@ -1015,10 +1073,10 @@ fn plate_turns(parts: &[Tries], slot: usize) -> Vec<Rotation> {
 }
 
 /// One set for each slot, without plates that stay as they are or were in an earlier set.
-fn separate_sets(tries: &BTreeMap<u32, Vec<Tries>>) -> Vec<TurnSet> {
+fn separate_sets(tries: &BTreeMap<u32, Vec<Tries>>, slots: &[Source]) -> Vec<TurnSet> {
     let mut seen: Vec<(u32, Vec<Rotation>)> = Vec::new();
     let mut sets = Vec::new();
-    for (slot, source) in slots().into_iter().enumerate() {
+    for (slot, source) in slots.iter().copied().enumerate() {
         let mut set = BTreeMap::new();
         for (plate, parts) in tries {
             let entry = (*plate, plate_turns(parts, slot));
@@ -1065,6 +1123,17 @@ pub fn angles(rotation: &Rotation) -> String {
     format!("X {x}\u{b0} Y {y}\u{b0} Z {z}\u{b0}")
 }
 
+/// Where a rotation comes among those tried: how well it stands, then what it costs. Lower is
+/// better. None if it has a problem the plate does not have now, or stands too loosely to suggest.
+fn rank(m: &Metrics, base: &Metrics) -> Option<(usize, f64)> {
+    if !safe(m, base) || more_air(m, base) {
+        return None;
+    }
+    let least = [STURDY * MARGIN, STURDY, SHAKY];
+    let level = least.iter().position(|least| m.hold.iter().all(|h| h.score >= *least))?;
+    Some((level, risky_score(m, base, 1.0)))
+}
+
 /// The quickest rotation that is not too shaky, and the best sturdy one. None if nothing tried is
 /// at least as good as the plate is now.
 fn best_rotations(tried: &[(&Metrics, &Vec<Rotation>)], base: &Metrics) -> Option<(Vec<Rotation>, Vec<Rotation>)> {
@@ -1077,10 +1146,9 @@ fn best_rotations(tried: &[(&Metrics, &Vec<Rotation>)], base: &Metrics) -> Optio
     };
     let quick = best(&|m| firm_enough(&m.hold, false), DARING)
         .or_else(|| best(&|m| as_firm_as(&m.hold, &base.hold), DARING))?;
-    let sturdy = best(&|m| m.hold.iter().all(|h| h.score >= STURDY * MARGIN), 1.0)
-        .or_else(|| best(&|m| firm_enough(&m.hold, true), 1.0))
-        .or_else(|| best(&|m| firm_enough(&m.hold, false), 1.0));
-    let sturdy = sturdy.unwrap_or(quick.clone());
+    let ranked = tried.iter().filter_map(|(m, turns)| Some((rank(m, base)?, *turns)));
+    let sturdy = ranked.min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)));
+    let sturdy = sturdy.map_or(quick.clone(), |s| s.1.clone());
     Some((quick, sturdy))
 }
 
@@ -1175,12 +1243,12 @@ fn tower_fix(project: &Project) -> Changes {
 /// Slice the project in `run` as it is, then in many rotations, and keep its report up to date.
 /// The options come later, from `make_options`, for the rotations the user picks.
 fn try_plates(
-    run: &mut Run, project: &Project, orca: &Path, threads: usize, cancel: &AtomicBool, events: &Sender<Event>,
+    run: &mut Run, turning: Turning, project: &Project, orca: &Path, threads: usize, cancel: &AtomicBool, events: &Sender<Event>,
 ) -> Result<(), String> {
     let plates = run.info.plates.clone();
     let folder = run.folder.clone();
     let mut runner = Runner::new(project, orca, threads, cancel, events, &folder);
-    runner.total = plates.len() * EXPECTED;
+    runner.total = plates.len() * expected(turning);
     let _ = events.send(Event::Progress { done: 0, total: runner.total, text: "Current settings".into() });
 
     let repeats: Vec<Variant> = (0..REPEATS)
@@ -1208,7 +1276,7 @@ fn try_plates(
     report.tower_fix = !fix.is_empty();
     let _ = events.send(Event::Update(Box::new(run.clone())));
 
-    let unknown = runner.find_rotations(&base, &fix, |r| {
+    let unknown = runner.find_rotations(turning, &base, &fix, |r| {
         let report = &mut run.info.report;
         (report.rotations, report.sturdy_rotations) = (r.rotations.clone(), r.sturdy.clone());
         report.trials = r.trials.clone();
@@ -1318,7 +1386,7 @@ fn save_thumbnail(run: &Run) {
 }
 
 fn run_trials(
-    file: &Path, plates: Vec<u32>, orca: &Path, threads: usize, cancel: &AtomicBool, events: &Sender<Event>,
+    file: &Path, plates: Vec<u32>, turning: Turning, orca: &Path, threads: usize, cancel: &AtomicBool, events: &Sender<Event>,
 ) -> Result<String, String> {
     let folder = store::new_folder()?;
     let mut run = Run {
@@ -1327,14 +1395,14 @@ fn run_trials(
             project: file.to_path_buf(),
             created: chrono::Local::now().format("%b %-d, %Y  %H:%M").to_string(),
             plates,
-            report: Report::default(),
+            report: Report { turning: Some(turning), ..Report::default() },
         },
     };
     let mut attempt = || {
         // Work on a copy, so the run can be repeated even if the original changes later.
         std::fs::copy(file, run.project_copy()).map_err(|e| format!("Cannot copy the project: {e}"))?;
         let project = Project::load(&run.project_copy())?;
-        try_plates(&mut run, &project, orca, threads, cancel, events)?;
+        try_plates(&mut run, turning, &project, orca, threads, cancel, events)?;
         save_thumbnail(&run);
         run.save().map_err(|e| format!("Cannot store this run: {e}"))?;
         let _ = events.send(Event::Update(Box::new(run.clone())));
@@ -1404,7 +1472,8 @@ fn run_export(
                 .unwrap();
             std::fs::copy(&sliced.gcode, &path).map_err(|e| format!("cannot save the G-code: {e}"))?;
             let droops = metrics.droops().then(|| format!("plate {plate} ({:.0} mm\u{b2})", metrics.over_air()));
-            let loose = metrics.loose().map(|_| format!("plate {plate}"));
+            let shaky = metrics.loose().or(metrics.on_supports().next());
+            let loose = shaky.map(|_| format!("plate {plate}"));
             Ok((path.file_name().unwrap_or_default().to_string_lossy().into_owned(), droops, loose))
         },
         |plate, result| {
@@ -1446,10 +1515,11 @@ fn in_background(events: Sender<Event>, work: impl FnOnce(&Sender<Event>) -> Res
     });
 }
 
+/// Slice the plates as they are, then turned.
 pub fn start(
-    file: PathBuf, plates: Vec<u32>, orca: PathBuf, threads: usize, cancel: Arc<AtomicBool>, events: Sender<Event>,
+    file: PathBuf, plates: Vec<u32>, turning: Turning, orca: PathBuf, threads: usize, cancel: Arc<AtomicBool>, events: Sender<Event>,
 ) {
-    in_background(events, move |e| run_trials(&file, plates, &orca, threads, &cancel, e));
+    in_background(events, move |e| run_trials(&file, plates, turning, &orca, threads, &cancel, e));
 }
 
 /// Make Careful, Balanced and Aggressive for one rotation of a plate in a stored run.
@@ -1648,14 +1718,15 @@ mod tests {
 
     #[test]
     fn each_rotation_of_a_plate_is_sliced_once() {
-        let count = slots().len();
+        let slots = slots(Turning::Both);
+        let count = slots.len();
         assert_eq!(count, (STEPS.len() + 1) * PER_SOURCE + 1);
         // One part: slot 0 stays as it is, 1 and 2 are the same, and the rest repeat the last.
         let mut one: Vec<Option<&str>> = vec![Some("b"); count];
         one[..3].copy_from_slice(&[None, Some("a"), Some("a")]);
         // Two parts, of which only one can be turned.
         let both = vec![tries("x", &one), tries("y", &vec![None; count])];
-        let sets = separate_sets(&[(1, vec![tries("x", &one)]), (2, both), (3, vec![])].into());
+        let sets = separate_sets(&[(1, vec![tries("x", &one)]), (2, both), (3, vec![])].into(), &slots);
         assert_eq!(sets.len(), count);
         for plate in [1, 2] {
             let used: Vec<usize> = (0..count).filter(|i| sets[*i].1.contains_key(&plate)).collect();
@@ -1665,10 +1736,96 @@ mod tests {
     }
 
     #[test]
+    fn one_axis_gives_one_slot_for_each_turn() {
+        for turning in Turning::ALL {
+            let Turning::Around(axis) = turning else { continue };
+            let slots = slots(turning);
+            assert_eq!(slots, vec![Source::Around(axis); AXIS_TURNS]);
+            assert_eq!(expected(turning), REPEATS + 1 + AXIS_TURNS);
+        }
+        assert_eq!(expected(Turning::Both), REPEATS + 1 + (STEPS.len() + 1) * PER_SOURCE + 1 + Z_TURNS.len() * 2);
+        assert_eq!(Turning::default(), Turning::Around(crate::orient::Axis::X));
+    }
+
+    /// A run around X with these results for plate 1, which now takes 100 seconds.
+    fn around_x(tried: Vec<Outcome>) -> Report {
+        let trial = |(n, outcome): (usize, Outcome)| {
+            let mut own = Measured::default();
+            own.insert(1, outcome, String::new());
+            Trial { plate: 1, source: Source::Around(crate::orient::Axis::X), choice: own.choice(&n.to_string(), "") }
+        };
+        let base = Measured { results: [(1, Ok(held(way(0, 100.0, 0.0), 1.4).metrics))].into(), ..Default::default() };
+        Report {
+            choices: vec![base.choice(BASE, "")], trials: tried.into_iter().enumerate().map(trial).collect(),
+            turning: Some(Turning::default()), ..Default::default()
+        }
+    }
+
+    fn top(report: &Report) -> Vec<&str> {
+        report.top(1).iter().map(|t| t.choice.id.as_str()).collect()
+    }
+
+    #[test]
+    fn the_top_puts_standing_firmly_before_speed() {
+        let m = |seconds, score| Ok(held(way(0, seconds, 0.0), score).metrics);
+        let sturdy = STURDY * MARGIN;
+        // From the limit up, and just under each limit.
+        let tried = vec![m(10.0, SHAKY), m(5.0, SHAKY - 0.001), m(90.0, sturdy), m(50.0, sturdy - 0.001), m(80.0, sturdy), m(20.0, STURDY - 0.001)];
+        assert_eq!(top(&around_x(tried)), ["4", "2", "3", "0", "5"], "the one below the least offered is left out");
+    }
+
+    #[test]
+    fn the_top_never_has_a_new_problem() {
+        let good = held(way(0, 90.0, 0.0), 2.0).metrics;
+        let with = |w| Metrics { warnings: vec![w], ..good.clone() };
+        let droops = held(way(0, 10.0, MIN_AREA), 2.0).metrics;
+        let tried = vec![Ok(with(Warning::Collision)), Ok(with(Warning::OffBed)), Ok(droops), Err("failed".into()), Ok(good.clone())];
+        assert_eq!(top(&around_x(tried)), ["4"]);
+        assert!(top(&around_x(vec![])).is_empty());
+        let mut report = around_x(vec![Ok(good)]);
+        assert!(report.top(2).is_empty(), "another plate");
+        for older in [None, Some(Turning::Both)] {
+            report.turning = older;
+            assert!(report.top(1).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_top_has_no_more_than_its_size_and_starts_with_the_best_sturdy_one() {
+        let base = held(way(0, 100.0, 0.0), 1.4).metrics;
+        for count in [1, TOP - 1, TOP, TOP + 1] {
+            let list: Vec<Metrics> = (0..count).map(|n| held(way(0, 90.0 - n as f64, 0.0), 2.0).metrics).collect();
+            let report = around_x(list.iter().cloned().map(Ok).collect());
+            assert_eq!(top(&report).len(), count.min(TOP));
+            let turns: Vec<Vec<Rotation>> = (0..count).map(|n| vec![rotation(&n.to_string())]).collect();
+            let tried: Vec<_> = list.iter().zip(&turns).collect();
+            assert_eq!(best_rotations(&tried, &base).unwrap().1[0].transform, top(&report)[0]);
+        }
+    }
+
+    #[test]
+    fn standing_on_supports_alone_is_pointed_out() {
+        let on = |foot, score| {
+            let hold = vec![Hold { part: "fin id:3 copy 0".into(), score, foot, height: 55.0, own: Some(0.1) }];
+            Metrics { hold, ..way(0, 90.0, 0.0).metrics }
+        };
+        let mut report = around_x(vec![Ok(on(3.0, 1.2)), Ok(on(50.0, 1.2)), Ok(on(3.0, 0.8)), Err("failed".into())]);
+        let notes = |r: &Report, n: usize| support_notes(&r.trials[n].choice);
+        assert!(notes(&report, 0)[0].starts_with("Plate 1: fin is 55 mm tall and stands on its supports alone, with 3 mm\u{b2}"));
+        assert!((1..4).all(|n| notes(&report, n).is_empty()), "its own foot, a loose part that has its own warning, a failed slice");
+        for (n, name) in [(0, "best of those tried"), (1, "best rotation")] {
+            let turns = vec![rotation("best")];
+            report.trials[n].choice.turns = turns.clone();
+            (report.rotations, report.sturdy_rotations) = ([(1, turns.clone())].into(), [(1, turns)].into());
+            assert_eq!(report.role(&report.trials[n]), Some(name));
+        }
+    }
+
+    #[test]
     fn missing_ways_up_leave_the_slots_in_line() {
         let part = Part { item: 0, name: String::new(), transform: [[0.0; 3]; 4], vertices: vec![], triangles: vec![] };
         let turns = line_up(&part, &[], Some(rotation("orca")));
-        assert_eq!(turns.len(), slots().len());
+        assert_eq!(turns.len(), slots(Turning::Both).len());
         assert!(turns[..turns.len() - 1].iter().all(|t| t.0.is_none()));
         assert_eq!(turns.last().unwrap().0, Some(rotation("orca")));
     }
@@ -1883,12 +2040,13 @@ mod tests {
     fn runs_from_before_the_trials_still_open() {
         let report = Report { choices: vec![measured("base", 100.0).choice(BASE, "")], ..Default::default() };
         let mut old = serde_json::to_value(&report).unwrap();
-        for field in ["trials", "options", "spread"] {
+        for field in ["trials", "options", "spread", "turning"] {
             old.as_object_mut().unwrap().remove(field);
         }
         old["choices"][0].as_object_mut().unwrap().remove("turns");
         let new: Report = serde_json::from_value(old).unwrap();
         assert!(new.trials.is_empty() && new.choices[0].turns.is_empty() && new.options.is_empty() && new.spread.is_empty());
+        assert!(new.turning.is_none());
     }
 
     #[test]

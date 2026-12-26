@@ -5,15 +5,16 @@ It slices variations of your project with the slicer already on the computer,
 measures each one, and lets you save the best as a new project. The original file
 is never changed and nothing is sent to the printer.
 
-Version 0.6.0. None of its suggestions has been printed successfully yet, so look each one
+Version 0.7.0. None of its suggestions has been printed successfully yet, so look each one
 over in Orca's preview and watch the first layers. See [backlog.md](backlog.md) for what is
 open and [docs/design.md](docs/design.md) for how it works.
 
 ## Use
 
 1. Save your project in Orca (`.3mf`).
-2. Run `orca-optimizer.exe` and drop the project on the window.
-3. Tick the plates to include and press **Try rotations**.
+2. Double-click `run.cmd` and drop the project on the window.
+3. Tick the plates to include, choose what to **Turn around** and press **Try rotations**. **X** turns the
+   parts all the way round that one axis. **X and Y** tilts them around both, which takes longer.
 4. Scroll through **Rotations tried** and click one. It appears next to your current settings
    in the preview, which stays in place while you scroll. Drag a picture to turn both, Ctrl +
    wheel to zoom. Pink is support interface: expect marks there.
@@ -50,7 +51,13 @@ the sliced file, so it cannot tell how well your printer cools or bridges.
 
 ## Which way up, and how firmly it stands
 
-The app turns every part around X and Y in steps of 90, 45, 30 and 15 degrees, and tries every
+**Around X, Y or Z:** the app slices the plate at every 15 degrees around that axis, 23 rotations, and puts
+the 5 best on top: those with a hold of 1 or more first, then by time, supports and swaps. Fewer are shown if the rest
+may come loose easily or have a new problem. The other angles are listed below them. Only that axis
+changes, so in Orca you enter one angle. Angles count from how the part stands in your project, and
+a flat side at an angle in between is missed. Turning around Z changes little about how firmly a part stands.
+
+**Around X and Y:** the app turns every part around both in steps of 90, 45, 30 and 15 degrees, and tries every
 flat side it can stand on. It scores these directions from the shape alone, then slices the 5
 most promising of each step size, 5 flat sides, and the rotation Orca suggests. With several
 parts on a plate, it also combines the best way up of each. The best rotations are then sliced
@@ -74,7 +81,8 @@ one where the part itself touches the bed is preferred.
 
 The scale is an estimate based on that one failed print. It knows nothing about a dirty bed,
 the wrong temperature or a filament that sticks badly. A tall part can also score well while
-resting almost only on supports, without a warning, so check the first layer in Orca.
+resting almost only on supports. That is marked **on supports only**: how well supports hold is a
+guess, so treat its score with care and check the first layer in Orca.
 
 ## Swaps against stability
 
@@ -96,7 +104,7 @@ Finished runs are kept with their pictures and a copy of the project, so any opt
 be saved or sliced again later. They are in `%LOCALAPPDATA%\OrcaOptimizer\runs`, about
 20 to 40 MB per plate, and can be deleted from the **Past runs** tab.
 
-Runs made before version 0.6 show the options that were made for all plates together. Those before 0.5 do not show the rotations tried. Those before 0.4 were not checked for how firmly parts stand, and before 0.3 not
+Each run says what it turned around. Those before 0.7 all used X and Y. Runs made before version 0.6 show the options that were made for all plates together. Those before 0.5 do not show the rotations tried. Those before 0.4 were not checked for how firmly parts stand, and before 0.3 not
 for parts printed over air. To check one, open it and choose **Test again** under **Plates**.
 
 ## Check scripts
@@ -123,20 +131,23 @@ build tools, which are needed. Then, in this folder:
     cargo test --release
     cargo build --release
 
-The app is then in `target/release`. Copy it to this folder to replace the old one.
+The app is then in `target/release`. `run.cmd` does the second step and starts the app. Without Rust, it starts the
+last version that was built.
 
 ## Command line
 
     orca-optimizer --cli project.3mf [--plates 1,3] [--jobs N] [--orca PATH]
-                   [--rotation best|now|ID] [--export balanced --to FOLDER]
+                   [--turn x|y|z|xy] [--rotation best|now|ID] [--export balanced --to FOLDER]
 
+`--turn` is what to turn around, X if you leave it out.
 Without `--rotation` it only tries the rotations and lists them with their IDs.
 
 ## What is in this folder
 
 | Path | Contents |
 | --- | --- |
-| `orca-optimizer.exe` | The app. Not on GitHub: [build it](#build-it) |
+| `run.cmd` | Starts the app, and builds it first if Rust is installed |
+| `target/release/` | The app itself, once built. Not on GitHub: [build it](#build-it) |
 | `src/` | Its source |
 | `scripts/` | The Python checks for Orca |
 | `prints/` | G-code ready to try: plates 1, 2 and 4 of `200头` in Balanced. Not on GitHub |

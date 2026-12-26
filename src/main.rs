@@ -16,11 +16,13 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 use engine::Event;
+use orient::Turning;
 
 /// Orca Optimizer.  With no options it opens the window.
 ///   orca-optimizer [project.3mf] [--start]
 ///   orca-optimizer --cli project.3mf [--plates 1,3] [--jobs N] [--orca PATH]
-///                  [--rotation best|now|ID] [--export balanced --to FOLDER]
+///                  [--turn x|y|z|xy] [--rotation best|now|ID] [--export balanced --to FOLDER]
+/// `--turn` is the axis to turn the parts around, X if not given. `xy` tilts them around both.
 /// Options are made for `--rotation`: the best one tried on each plate, the plates as they are,
 /// or a rotation from the list.
 fn main() -> eframe::Result {
@@ -33,7 +35,8 @@ fn main() -> eframe::Result {
         let plates = value("--plates").map(|p| p.split(',').filter_map(|n| n.trim().parse().ok()).collect());
         let jobs = value("--jobs").and_then(|n| n.parse().ok()).unwrap_or_else(engine::default_threads);
         let export = value("--export").zip(value("--to").map(PathBuf::from));
-        if let Err(error) = cli(file, plates, orca, jobs, value("--rotation"), export) {
+        let done = turning(value("--turn").as_deref()).and_then(|t| cli(file, plates, t, orca, jobs, value("--rotation"), export));
+        if let Err(error) = done {
             println!("Error: {error}");
             std::process::exit(1);
         }
@@ -54,8 +57,15 @@ fn main() -> eframe::Result {
     )
 }
 
+/// The rotations to try, as typed on the command line.
+fn turning(word: Option<&str>) -> Result<Turning, String> {
+    let Some(word) = word else { return Ok(Turning::default()) };
+    let same = |t: &Turning| t.label().to_lowercase().replace(" and ", "") == word.to_lowercase();
+    Turning::ALL.into_iter().find(same).ok_or(format!("--turn can be x, y, z or xy, not {word}"))
+}
+
 fn cli(
-    file: Option<PathBuf>, plates: Option<Vec<u32>>, orca: Option<PathBuf>, jobs: usize,
+    file: Option<PathBuf>, plates: Option<Vec<u32>>, turning: Turning, orca: Option<PathBuf>, jobs: usize,
     rotation: Option<String>, export: Option<(String, PathBuf)>,
 ) -> Result<(), String> {
     let file = file.ok_or("give a .3mf project")?;
@@ -64,7 +74,7 @@ fn cli(
     let plates = plates.unwrap_or_else(|| project.plates.iter().map(|p| p.number).collect());
     let stop = || Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
-    engine::start(file, plates, orca.clone(), jobs, stop(), tx);
+    engine::start(file, plates.clone(), turning, orca.clone(), jobs, stop(), tx);
     let (run, message) = wait(rx)?;
     println!("{message}");
     let mut run = run.ok_or("nothing was measured")?;
@@ -75,13 +85,14 @@ fn cli(
     }
     let show = |o: &engine::Outcome| match o {
         Ok(m) => format!(
-            "{:>7} {:>5.1} {:>5.1} {:>5.1} {:>4} {:>4.0} {:>4.1} {}",
+            "{:>7} {:>5.1} {:>5.1} {:>5.1} {:>4} {:>4.0} {:>4.1} {:>4.0} {}",
             app::duration(m.seconds), m.support_g, m.special_g, m.total_g, m.swaps, m.over_air(), m.hold.first().map_or(0.0, |h| h.score),
-            m.warnings.iter().map(|w| w.text()).collect::<Vec<_>>().join(", ")
+            m.hold.first().map_or(0.0, |h| h.foot),
+            m.warnings.iter().map(|w| w.text()).chain(m.on_supports().map(|_| "on supports only")).collect::<Vec<_>>().join(", ")
         ),
         Err(e) => format!("FAILED {e}"),
     };
-    println!("{:<38}     {:>7} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4}", "", "time", "supp", "sPLA", "total", "swap", "air", "hold");
+    println!("{:<38}     {:>7} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4}", "", "time", "supp", "sPLA", "total", "swap", "air", "hold", "foot");
     let report = &run.info.report;
     for choice in report.choices.iter().chain(report.options.iter().flat_map(|o| &o.choices)) {
         let name = if choice.suggested { format!("\n== {} (--export {})", choice.name, choice.id) } else { choice.name.clone() };
@@ -98,6 +109,9 @@ fn cli(
             for (_, note) in report.base().map(|b| engine::hold_notes(choice, b)).unwrap_or_default() {
                 println!("   {note}");
             }
+            for note in engine::support_notes(choice) {
+                println!("   {note}");
+            }
         }
     }
     println!("\nRotations tried, with full support (--export ID)");
@@ -105,6 +119,11 @@ fn cli(
         let (id, name, source) = (&trial.choice.id, &trial.choice.name, trial.source.label());
         let result = trial.choice.results.get(&trial.plate).map(show).unwrap_or_default();
         println!("{id:<14} {name:<24} {result} {} [{source}]", report.role(trial).unwrap_or(""));
+    }
+    for plate in plates {
+        for (n, trial) in report.top(plate).into_iter().enumerate() {
+            println!("{}Plate {plate}, number {}: {} {}", if n == 0 { "\n" } else { "" }, n + 1, trial.choice.id, trial.choice.name);
+        }
     }
     if let Some(base) = report.base() {
         for note in engine::misuse_notes(&base.results) {
@@ -188,6 +207,16 @@ mod tests {
             choices: vec![choice(BASE, &[1, 2])], trials: vec![trial], sturdy_rotations: [(1, vec![turn])].into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_axis_is_read_from_the_command_line() {
+        use orient::Axis;
+        let read = |w| turning(Some(w)).ok();
+        assert_eq!(turning(None), Ok(Turning::default()));
+        assert_eq!([read("x"), read("Y"), read("z")], [Axis::X, Axis::Y, Axis::Z].map(|a| Some(Turning::Around(a))));
+        assert_eq!(read("xy"), Some(Turning::Both));
+        assert!(["", "yx", "x y", "a"].iter().all(|w| read(w).is_none()));
     }
 
     #[test]

@@ -64,7 +64,7 @@ Unit tests don't start the slicer. After changing how options are chosen, also r
 ## Build and test
 
     cargo test --release
-    cargo build --release        # then copy target\release\orca-optimizer.exe to this folder
+    cargo build --release        # the user starts target\release\orca-optimizer.exe with run.cmd
 
 Try a real project without touching the user's runs, by pointing `LOCALAPPDATA` at a temporary folder (Git Bash):
 

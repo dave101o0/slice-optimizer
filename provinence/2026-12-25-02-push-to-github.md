@@ -107,3 +107,16 @@ This answered the question whether to commit and push 0.5.0 and 0.6.0.
 - `.gitignore` now has `*.gcode`, for any folder, and `samples/failed-plate1.zip`, which has G-code inside.
 - The three files in `prints/` stay on this computer. They were never in the repository, and the backlog has the user
   printing them. The user was asked whether to delete them.
+
+## 6. A file to start the app (2026-12-26)
+
+> run the app, cargo doesn't work here for some reason. Make a cmd file I can run
+
+- `cargo` failed because Rust isn't installed on this computer. The agent's copy is in a temporary folder.
+- `orca-optimizer.exe` was no longer in the project folder, so there was nothing to start. The 0.6.0 build is now in
+  `target/release`, which Git ignores.
+- Added `run.cmd`. It builds first if it finds Rust, and otherwise starts the last build. Tried without an app, without
+  Rust, and with a failing build. A build that succeeds was not tried through it.
+- Started the app with it.
+
+**Open:** installing Rust properly. `run.cmd` is not committed yet.

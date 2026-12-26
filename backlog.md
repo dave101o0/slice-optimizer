@@ -7,6 +7,9 @@ trusted, and most of the open work depends on it.
 
 ## For the user
 
+- [ ] Find out why Windows crashed on 2026-12-26 at 15:02 (error 0x119, from the graphics driver) while the app was slicing
+      with 3 slices at once. It is the first crash in the Windows log. The NVIDIA driver, dated 2026-11-27, logged 2 errors
+      minutes before. Update or roll back the driver, and save other work before a long run
 - [ ] Say which filament was in toolhead 4 for the failed print. The project expects matte yellow and the photo shows
       translucent white. If it was the support filament, that alone could explain the failure, and the hold scale has to
       be set again
@@ -44,13 +47,21 @@ trusted, and most of the open work depends on it.
 - [x] Show every rotation tried in the window, with its picture, time and hold
 - [x] Keep the preview in place while the rotations scroll
 - [x] Make Careful, Balanced and Aggressive only for the rotation the user picks
+- [x] Pick one axis to turn around, slice every 15° around it, and put the 5 best on top
+- [x] Warn when a part stands on supports alone, and don't call it sturdy
 
 ## Next
 
-- [ ] **Fix first:** plate 3's helmet stands on supports alone and gets no warning. Careful and Balanced turn it to a
+- [ ] **Fix first:** plate 3's helmet stands on supports alone. Since 0.7 that gives a warning, but it is still picked. Careful and Balanced turn it to a
       position with 2 mm² of its own on the bed, because support contact lifts its hold to 1.6. `shakiness` prefers a real
       foot, but too weakly to change the pick. A position on its side with a hold of about 3.5 was among those sliced.
-      Decide whether a tall part needs a foot of its own to count as sturdy, or at least a warning
+      Decide whether a tall part needs a foot of its own to count as sturdy. The same decides the order of the 5 best
+      around X on plate 1, where 4 stand on supports alone
+- [ ] Slice a plate with several parts around one axis, and run **Make options** on one of those rotations. Only the parts
+      in between were tested: the real run stopped when Windows crashed
+- [ ] Around one axis, also try the angles where a flat side meets the bed. Steps of 15° count from how the part stands, so
+      a project that was tilted by hand can miss them all
+- [ ] In a tile, "over air" hides "may come loose". Plate 1 as placed has a hold of 0.15 and doesn't say so in words
 - [ ] Careful barely saves time on the test project (10h05m, now 10h12m), because it keeps every swap. Decide whether it
       should be shown when Balanced is as sturdy and much faster
 - [ ] Set the hold scale from real prints. `STURDY`, `SHAKY` and `SUPPORT_SHARE` in `src/hold.rs` rest on one failed

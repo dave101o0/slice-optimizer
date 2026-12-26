@@ -61,6 +61,11 @@ impl Metrics {
         self.hold.first().filter(|h| h.score < STURDY)
     }
 
+    /// Parts that count as sturdy only because of their supports.
+    pub fn on_supports(&self) -> impl Iterator<Item = &Hold> {
+        self.hold.iter().filter(|h| h.score >= STURDY && h.on_supports())
+    }
+
     pub fn droops(&self) -> bool {
         self.over_air() >= MIN_AREA
     }
