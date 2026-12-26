@@ -48,3 +48,4 @@ The rows for 2026-12-25 were written at the end of that day, from the conversati
 | D40 | 2026-12-26 | Clear the presets when another project is opened | The same filament number can be something else there | Agent | Active |
 | D41 | 2026-12-26 | Let X, Y and Z be picked in any combination, and slice every 15° around each on its own as one set. The 5 best are of the whole set | User request. The agent read "as a set" this way, because every combination of three angles would be 13,823 slices | User, reading by agent | Active |
 | D42 | 2026-12-26 | Keep X and Y together as a separate choice that replaces the single axes, and always leave one axis picked | It is a different search, and with nothing picked there is nothing to try | Agent | Active |
+| D43 | 2026-12-26 | Trust `G:/claude/slice-optimizer` in the global Git settings, and no other folder | Drive G: does not record who owns a file, so Git refused to work there | User | Active |

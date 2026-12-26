@@ -27,3 +27,21 @@ This answers the open question of session 5, whether to commit 0.8.0 and 0.9.0.
 - Nothing was sliced with the presets or with several axes (D35), and nothing has been printed.
 
 **Open:** whether to go on slicing after the Windows crash.
+
+Pushed to `main` as `9e65797`, and checked that GitHub has the same commit.
+
+## 2. Let Git work on drive G:
+
+> https://github.com/dave101o0/slice-optimizer - good set it up and push
+
+"Set it up" was read as the Git exception offered at the end of message 1.
+
+**Done**
+
+- Added `G:/claude/slice-optimizer` to `safe.directory` in the user's Git settings, for this folder only (D43).
+- The link was already set as `origin`, so nothing had to change there.
+- Committed and pushed this record. No code changed.
+
+**Verified:** plain `git status` works in the folder without an exception for each command.
+
+**Open:** whether to go on slicing after the Windows crash.
