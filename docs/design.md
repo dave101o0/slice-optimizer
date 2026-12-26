@@ -12,7 +12,7 @@ been sliced.
 ```mermaid
 flowchart TD
     P[Project .3mf] --> B[Slice the current settings 3 times]
-    B --> A[One axis: slice every 15° around it]
+    B --> A[Single axes: slice every 15° around each]
     A --> M
     B --> R[Two axes: score every way up from the mesh]
     R --> S[Slice the 5 best of each step size, 5 flat sides and Orca's own]
@@ -35,11 +35,35 @@ are for, because what helps in one can be useless in another.
 The current settings are sliced three times because tree supports come out
 a little different each time. Gains smaller than that spread are ignored.
 
+## Presets
+
+Before a run the user can pick a support interface filament, a gap (`Z=0` or 0.2 mm) and a layer height, in the
+**Options** tab. `Preset` in `src/preset.rs` holds them, and the run stores them.
+
+- **They go into every slice except the current settings.** So the comparison shows what they gain or cost, and the
+  rotations are ranked with the settings they will be printed with.
+- **No option changes them again.** `open_levers` leaves out each setting that would, and Balanced and Aggressive only try
+  without support filament if that fits what was picked. With an interface filament or `Z=0` picked, it doesn't.
+- **`Z=0`** sets the top and bottom distance and both interface spacings to 0, as the user's own "z=0" profiles in Orca do.
+  The interface pattern stays as it is in the project.
+- **Layer heights** are those Snapmaker has a profile for on the U1, from 0.08 to 0.28 mm, within the printer's limits and at
+  most 70% of the smallest nozzle.
+- **They're refused before anything is sliced** if the project has no such filament or the nozzle can't do the height.
+- **They belong to one project.** Opening another clears them, because filament 2 can be something else there. A past run
+  brings back its own.
+
+With no gap, supports in ordinary filament can fuse to the part, and nothing in the sliced file shows it. The app warns when
+the gap is 0 and the interface filament isn't marked as support material. This rests on that mark only: it doesn't know which
+plastics stick to each other. Parts with their own value for a picked setting keep it, and the app names them.
+
+Trying other presets takes a new run, rotations included.
+
 ## Modules
 
 | File | Job |
 |---|---|
 | `project.rs` | Reads a `.3mf`, writes copies with other settings, per-part settings or rotations |
+| `preset.rs` | The settings the user picks before a run, and what to know about them |
 | `orient.rs` | Scores ways up from the mesh, and turns one into a placement with its X, Y and Z angles |
 | `gcode.rs` | Reads G-code once: time, material, swaps, collisions. Feeds the next three |
 | `air.rs` | Finds plastic printed over air |
@@ -118,22 +142,26 @@ at most.
 
 ## Which way up
 
-The user picks what to turn around before a run (`Turning`): **X**, **Y** or **Z** alone, or **X and Y** together. X is
-the default. The user doesn't think much of turning around two axes, but wanted to keep it.
+The user picks what to turn around before a run (`Turning`): any of **X**, **Y** and **Z**, each on its own, or **X and Y
+together**. X is the default, and one axis always stays picked. The user doesn't think much of turning around two axes at
+once, but wanted to keep it.
 
-### Around one axis
+### Around single axes
 
-Every 15° (`AXIS_STEP`) is sliced, so 23 rotations. That is few enough to measure them all, so none is dropped because of
-an estimate. Only that axis changes: the part isn't turned around Z to save room, isn't laid on a flat side, and Orca's
-own suggestion is left out, because all of these need a second axis. With several parts, all turn by the same angle, and
-then `mix` combines the best angle of each.
+Every 15° (`AXIS_STEP`) around each picked axis is sliced, so 23 rotations per axis and 69 for all three. That is few enough
+to measure them all, so none is dropped because of an estimate. Axes are never combined in one rotation: every combination
+of the three would be 13,823 slices. Only one axis changes: the part isn't turned around Z to save room, isn't laid on a flat side, and Orca's
+own suggestion is left out, because all of these need a second axis. With several parts, all turn by the same angle
+around the same axis, and then `mix` combines the best of each, which can be around different axes.
 
-`rank` picks the 5 best (`TOP`) from the measured results: those with a hold of 1.15 or more first, then 1.0, then 0.5,
+`rank` picks the 5 best (`TOP`) of all picked axes together from the measured results: those with a hold of 1.15 or more first, then 1.0, then 0.5,
 and within each by `score`. A rotation is left out if it has a new problem, prints more over air than now, or has a hold
 under 0.5. So there can be fewer than 5, and the ones below 1.0 keep their warning.
 
 The angles count from how the part stands in the project. A flat side between two steps is missed. Around Z the part keeps
-standing the same way, so hold hardly changes.
+standing the same way, so hold hardly changes. If the part already stands well, rotations around Z can therefore fill
+several of the 5 places. Half a turn around X and half a turn around Y also stand the same way, half a turn around Z apart.
+Both are sliced.
 
 ### Around X and Y together
 
@@ -175,6 +203,8 @@ loose can, and its options keep the warning.
 | Wants every part sturdy | Yes | Yes | Down to 0.5 | Yes |
 | Fixes what already prints over air | Yes | No | No | No |
 | May drop support filament | No | If it gains about 10% | If it gains about 10% | No |
+
+Presets are in all four, and don't count as a change.
 
 These are goals: if the picked rotation can't reach them, the best way found is offered with its warning.
 

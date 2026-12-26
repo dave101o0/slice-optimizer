@@ -32,7 +32,7 @@ A module may only use ones above it in this table, or to its left in the same ro
 |---|---|---|
 | Blocks | `preview` `hold` | Compute. `preview` also stores its own files |
 | Measuring | `air` `gcode` | Turn G-code text into numbers |
-| The project | `project` `orient` | Read and write `.3mf` files, and place parts |
+| The project | `project` `orient` `preset` | Read and write `.3mf` files, place parts, and hold what the user picked |
 | Running | `engine` `store` | Start the slicer, choose options, keep runs |
 | Programs | `app` `main` | Show things and pass on clicks |
 

@@ -48,7 +48,9 @@ trusted, and most of the open work depends on it.
 - [x] Keep the preview in place while the rotations scroll
 - [x] Make Careful, Balanced and Aggressive only for the rotation the user picks
 - [x] Pick one axis to turn around, slice every 15° around it, and put the 5 best on top
+- [x] Pick several axes at once, slice every 15° around each on its own, and put the 5 best of them all on top
 - [x] Warn when a part stands on supports alone, and don't call it sturdy
+- [x] **Options** tab: pick the support interface filament, Z=0 or a gap, and the layer height for a whole run
 
 ## Next
 
@@ -57,6 +59,11 @@ trusted, and most of the open work depends on it.
       foot, but too weakly to change the pick. A position on its side with a hold of about 3.5 was among those sliced.
       Decide whether a tall part needs a foot of its own to count as sturdy. The same decides the order of the 5 best
       around X on plate 1, where 4 stand on supports alone
+- [ ] Slice a real project with presets, once the user agrees to slicing again (D35). So far only tests and pictures of the
+      window show that they work. Check that Orca takes each interface filament, and that the times change as expected
+- [ ] Try other presets on a rotation that was already found, without slicing all rotations again
+- [ ] Slice a real project around X, Y and Z in one run, once the user agrees to slicing again (D35). Only tests and drawn
+      pictures of the window show that it works. Watch whether rotations around Z crowd others out of the 5 best
 - [ ] Slice a plate with several parts around one axis, and run **Make options** on one of those rotations. Only the parts
       in between were tested: the real run stopped when Windows crashed
 - [ ] Around one axis, also try the angles where a flat side meets the bed. Steps of 15° count from how the part stands, so

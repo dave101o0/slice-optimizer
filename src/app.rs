@@ -13,7 +13,8 @@ use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
 use crate::engine::{self, Choice, Event, Options, Outcome, Report, Risk, Trial, BASE};
 use crate::gcode::Metrics;
 use crate::hold::SHAKY;
-use crate::orient::{Source, Turning, AXIS_STEP};
+use crate::orient::{Axis, Source, Turning, AXIS_STEP, AXIS_TURNS};
+use crate::preset::{self, Gap, Preset};
 use crate::preview::{self, Camera, Preview, Show};
 use crate::project::Project;
 use crate::store::{self, Run};
@@ -80,6 +81,7 @@ enum Job {
 #[derive(PartialEq)]
 enum Tab {
     Plates,
+    Options,
     Runs,
 }
 
@@ -131,6 +133,8 @@ pub struct App {
     threads: usize,
     /// Which rotations the next test tries.
     turning: Turning,
+    /// Settings the next test uses everywhere.
+    preset: Preset,
     busy: Option<Busy>,
     /// The run on screen, which may still be in progress.
     run: Option<Run>,
@@ -173,6 +177,7 @@ impl App {
             orca,
             threads: engine::default_threads(),
             turning: Turning::default(),
+            preset: Preset::default(),
             busy: None,
             run: None,
             runs,
@@ -223,6 +228,8 @@ impl App {
             Ok(project) => {
                 self.clear_results();
                 self.set_project(ctx, project);
+                // Filament 2 can be something else entirely in another project.
+                self.preset = Preset::default();
                 self.tab = Tab::Plates;
             }
             Err(e) => self.fail(e),
@@ -249,6 +256,7 @@ impl App {
         }
         self.message = note.map(|n| (WARN, n.to_string()));
         self.show_first_plate(&run.info.report);
+        self.preset = run.info.report.preset;
         self.run = Some(run);
     }
 
@@ -316,8 +324,8 @@ impl App {
             return self.fail("The selected plates are no longer in this project. Open it again.");
         }
         self.clear_results();
-        let (threads, turning) = (self.threads, self.turning);
-        self.work(Job::Test, |cancel, events| engine::start(file, plates, turning, orca, threads, cancel, events));
+        let (threads, turning, preset) = (self.threads, self.turning, self.preset);
+        self.work(Job::Test, |cancel, events| engine::start(file, plates, turning, preset, orca, threads, cancel, events));
     }
 
     fn work(&mut self, job: Job, begin: impl FnOnce(Arc<AtomicBool>, std::sync::mpsc::Sender<Event>)) {
@@ -450,11 +458,13 @@ impl App {
     fn side(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Plates, "Plates");
+            ui.selectable_value(&mut self.tab, Tab::Options, "Options");
             ui.selectable_value(&mut self.tab, Tab::Runs, format!("Past runs ({})", self.runs.len()));
         });
         ui.separator();
         match self.tab {
             Tab::Plates => self.plates(ui),
+            Tab::Options => self.presets(ui),
             Tab::Runs => self.past_runs(ui),
         }
     }
@@ -477,7 +487,7 @@ impl App {
             });
         });
         ui.add_space(4.0);
-        let footer = 116.0;
+        let footer = 138.0;
         egui::ScrollArea::vertical().max_height((ui.available_height() - footer).max(80.0)).show(ui, |ui| {
             for plate in &project.plates {
                 ui.add_enabled_ui(idle, |ui| {
@@ -516,6 +526,48 @@ impl App {
             ui.add(egui::Slider::new(&mut self.threads, 1..=8).text("slices at once"))
                 .on_hover_text("Higher is faster but uses more processor and memory.");
         });
+        if !self.preset.is_empty() {
+            ui.add(egui::Label::new(RichText::new(format!("With {}", self.preset.text())).small().weak()).truncate())
+                .on_hover_text("Picked under Options.");
+        }
+        self.start_button(ui);
+    }
+
+    /// The settings to use for everything in the next test.
+    fn presets(&mut self, ui: &mut egui::Ui) {
+        let Some(project) = &self.project else {
+            ui.weak("Open a project to see its options.");
+            return;
+        };
+        let (idle, picked) = (self.busy.is_none(), &mut self.preset);
+        let other = self.run.as_ref().is_some_and(|r| r.info.report.preset != *picked);
+        let footer = 48.0;
+        egui::ScrollArea::vertical().max_height((ui.available_height() - footer).max(80.0)).show(ui, |ui| {
+            if !idle {
+                ui.disable();
+            }
+            ui.add(egui::Label::new(RichText::new("Used for every rotation and option in the next test, and never varied. \
+                Your current settings stay as they are, to compare with.").small().weak()).wrap());
+            ui.add_space(6.0);
+            interface_choice(ui, project, picked);
+            ui.add_space(8.0);
+            gap_choice(ui, project, picked);
+            ui.add_space(8.0);
+            layer_choice(ui, project, picked);
+            ui.add_space(8.0);
+            for note in picked.notes(project) {
+                ui.colored_label(WARN, RichText::new(note).small());
+            }
+            if other {
+                ui.add(egui::Label::new(RichText::new("The results shown were made with other options. Test again to use these.").small().weak()).wrap());
+            }
+        });
+        ui.separator();
+        self.start_button(ui);
+    }
+
+    /// Starts a test, or stops what is going on.
+    fn start_button(&mut self, ui: &mut egui::Ui) {
         if let Some(busy) = &self.busy {
             if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("Stop")).clicked() {
                 busy.cancel.store(true, Ordering::Relaxed);
@@ -532,14 +584,18 @@ impl App {
         }
     }
 
-    /// Which axis to turn the parts around.
+    /// Which axes to turn the parts around: any of them one at a time, or two at once.
     fn turning_choice(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Turn around");
-            for turning in Turning::ALL {
-                ui.selectable_value(&mut self.turning, turning, turning.label()).on_hover_text(turning_help(turning));
+            for axis in Axis::ALL {
+                let mut picked = self.turning.is_around(axis);
+                if ui.checkbox(&mut picked, axis.label()).on_hover_text(axis_help(axis)).clicked() {
+                    self.turning = self.turning.toggled(axis);
+                }
             }
         });
+        ui.radio_value(&mut self.turning, Turning::Both, "or X and Y together").on_hover_text(TILT_HELP);
     }
 
     fn past_runs(&mut self, ui: &mut egui::Ui) {
@@ -704,7 +760,7 @@ impl App {
         self.view_controls(ui, &run.info.report, base);
         self.compare(ui, run, base, choice, height);
         self.cards(ui, run);
-        self.changes(ui, choice);
+        self.changes(ui, &run.info.report.preset, choice);
         self.notes(ui, run, base, choice);
         self.actions(ui, run, base, choice);
     }
@@ -934,9 +990,12 @@ impl App {
     }
 
     /// What the chosen option changes.
-    fn changes(&mut self, ui: &mut egui::Ui, choice: &Choice) {
+    fn changes(&mut self, ui: &mut egui::Ui, preset: &Preset, choice: &Choice) {
         ui.horizontal_wrapped(|ui| {
             ui.strong(if choice.id == BASE { "Current settings" } else { &choice.name });
+            if choice.id != BASE && !preset.is_empty() {
+                ui.label(format!("With {}.", preset.text())).on_hover_text("Picked under Options before this test.");
+            }
             if !choice.rotate.is_empty() {
                 ui.label(format!("Rotates {}.", plate_list(&choice.rotate)));
             }
@@ -974,6 +1033,9 @@ impl App {
             for text in engine::support_notes(choice) {
                 ui.colored_label(WARN, text);
             }
+            for text in report.preset_notes.iter().filter(|_| choice.id != BASE) {
+                ui.colored_label(WARN, text);
+            }
             for (plate, worse, text) in engine::air_notes(choice, base) {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(if worse { BAD } else { WARN }, text);
@@ -985,7 +1047,8 @@ impl App {
                 });
             }
             if report.trials.iter().any(|t| t.choice.id == choice.id) {
-                ui.weak("Sliced with your own settings and full support, to compare rotations.");
+                let settings = if report.preset.is_empty() { "your own settings" } else { "the presets you picked" };
+                ui.weak(format!("Sliced with {settings} and full support, to compare rotations."));
             } else if let Some(plate) = report.plate_of(&choice.id).filter(|_| self.has_other_plates(run)) {
                 ui.weak(format!("Made for plate {plate} only. In a saved project its settings also apply to the other plates, which \
                     were not checked with them, so print only plate {plate} from it."));
@@ -1264,22 +1327,73 @@ fn problems(m: &Metrics) -> (String, Color32) {
     (list.join(", "), color)
 }
 
-/// What a search does, for the person choosing one.
-fn turning_help(turning: Turning) -> String {
-    match turning {
-        Turning::Around(crate::orient::Axis::Z) => format!(
-            "Slices every {AXIS_STEP}\u{b0} around Z. The part keeps standing the same way, so this changes little about how firmly it stands."),
-        Turning::Around(_) => format!(
-            "Slices every {AXIS_STEP}\u{b0} around {} only, then shows the {} best. A flat side at an angle in between is not tried.",
-            turning.label(), engine::TOP),
-        Turning::Both => "Tilts the part around two axes at once, and lays it on its flat sides. Slices more, and is harder to repeat in Orca.".into(),
-    }
+/// What turning around two axes does, for the person choosing it.
+const TILT_HELP: &str = "Tilts the part around two axes at once, and lays it on its flat sides, instead of turning it \
+    around one axis at a time. Harder to repeat in Orca.";
+
+/// What picking an axis does, for the person choosing it.
+fn axis_help(axis: Axis) -> String {
+    let limit = match axis {
+        Axis::Z => "The part keeps standing the same way, so this changes little about how firmly it stands.",
+        _ => "A flat side at an angle in between is not tried.",
+    };
+    format!("Slices every {AXIS_STEP}\u{b0} around {}, {AXIS_TURNS} rotations of each plate. {limit} \
+        Pick several axes to try each on its own and see the {} best of them all.", axis.label(), engine::TOP)
 }
 
 /// What a stored run looked at, in a few words. Older runs do not say which axes.
 fn tested(info: &store::Info) -> String {
     let around = info.report.turning.map_or(String::new(), |t| format!(", around {}", t.label()));
-    format!("{}{around}", plate_list(&info.plates))
+    let preset = if info.report.preset.is_empty() { String::new() } else { format!(", {}", info.report.preset.text()) };
+    format!("{}{around}{preset}", plate_list(&info.plates))
+}
+
+/// The choice to leave a setting alone, with the value it has in the project if that is known.
+fn as_in_project(value: Option<String>) -> String {
+    value.map_or("As in project".into(), |v| format!("As in project ({v})"))
+}
+
+/// Which filament touches the part, with its color.
+fn interface_choice(ui: &mut egui::Ui, project: &Project, picked: &mut Preset) {
+    ui.strong("Support interface filament");
+    let now = project.number("support_interface_filament").map(|n| if n == 0.0 { "the part's own".into() } else { n.to_string() });
+    ui.radio_value(&mut picked.interface, None, as_in_project(now));
+    for f in project.filaments() {
+        ui.horizontal(|ui| {
+            let support = if f.support { ", for supports" } else { "" };
+            ui.radio_value(&mut picked.interface, Some(f.number), format!("{}: {}{support}", f.number, f.kind)).on_hover_text(&f.name);
+            if let Ok(color) = Color32::from_hex(&f.color) {
+                let (area, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                ui.painter().rect(area, 2.0, color, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
+            }
+        });
+    }
+}
+
+/// How far supports stay from the part.
+fn gap_choice(ui: &mut egui::Ui, project: &Project, picked: &mut Preset) {
+    ui.strong("Between support and part");
+    let now = project.number("support_top_z_distance").map(|mm| format!("{mm} mm"));
+    ui.radio_value(&mut picked.gap, None, as_in_project(now));
+    for gap in Gap::ALL {
+        let help = match gap {
+            Gap::Zero => "No gap above or below supports, and no space between the interface lines. Gives the smoothest undersides, \
+                but only comes off cleanly with support filament.",
+            Gap::Break => "For supports in the same plastic as the part. They break off, and leave rougher undersides.",
+        };
+        ui.radio_value(&mut picked.gap, Some(gap), gap.label()).on_hover_text(help);
+    }
+}
+
+fn layer_choice(ui: &mut egui::Ui, project: &Project, picked: &mut Preset) {
+    ui.strong("Layer height");
+    let now = project.number("layer_height").map(|mm| format!("{mm} mm"));
+    ui.radio_value(&mut picked.layer, None, as_in_project(now));
+    ui.horizontal_wrapped(|ui| {
+        for height in preset::layer_heights(project) {
+            ui.radio_value(&mut picked.layer, Some(height), format!("{height:.2}"));
+        }
+    });
 }
 
 /// The tiles under each title: the `top` rotations, then the rest grouped by how they were found.
@@ -1387,7 +1501,8 @@ mod tests {
     use crate::air::{Air, Spot};
     use crate::hold::Hold;
     use crate::engine::Tweak;
-    use crate::orient::Rotation;
+    use crate::orient::{Axes, Rotation};
+    use crate::project::sample;
     use crate::preview::{Builder, Layer};
     use egui::{pos2, Event as Input, PointerButton, Pos2, RawInput, Rect, Shape};
 
@@ -1724,10 +1839,9 @@ mod tests {
 
     #[test]
     fn the_best_around_one_axis_come_first() {
-        use crate::orient::Axis;
         let mut s = screen_with_rotations();
         let report = &mut s.app.run.as_mut().unwrap().info.report;
-        report.turning = Some(Turning::Around(Axis::X));
+        report.turning = Some(Turning::default());
         for t in &mut report.trials {
             t.source = Source::Around(Axis::X);
         }
@@ -1740,36 +1854,92 @@ mod tests {
         assert!(s.find("The best one").is_some() && s.find(SHAKY_TILE).is_some(), "{:?}", s.texts);
     }
 
-    /// The least that opens as a project: one plate with one part.
-    fn small_project() -> Project {
-        use std::io::Write;
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("small.3mf");
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-        let plates = r#"<config><object id="1"/><plate><metadata key="plater_id" value="1"/><model_instance>
-            <metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate></config>"#;
-        for (name, text) in [("Metadata/project_settings.config", "{}"), ("Metadata/model_settings.config", plates)] {
-            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-            zip.write_all(text.as_bytes()).unwrap();
+    const TWO_FILAMENTS: &str = r##"{"enable_support": "1", "support_interface_filament": "2", "support_top_z_distance": "0",
+        "layer_height": "0.12", "nozzle_diameter": ["0.4"], "filament_type": ["PLA", "PLA"], "filament_is_support": ["0", "1"],
+        "filament_colour": ["#F0BE02", "wrong"]}"##;
+
+    #[test]
+    fn presets_are_picked_in_their_own_tab() {
+        let mut s = screen();
+        s.click("Options");
+        assert!(s.find("Open a project to see its options.").is_some());
+        s.app.project = Some(sample::project(TWO_FILAMENTS));
+        s.frame(vec![]);
+        for now in ["As in project (2)", "As in project (0 mm)", "As in project (0.12 mm)"] {
+            assert!(s.find(now).is_some(), "{now}: {:?}", s.texts);
         }
-        zip.finish().unwrap();
-        Project::load(&path).unwrap()
+        assert!(s.app.preset.is_empty() && s.find("3: PLA").is_none(), "only the filaments of the project");
+        let warned = |s: &Screen| s.texts.iter().any(|t| t.0.contains("may fuse"));
+        s.click("2: PLA, for supports");
+        assert!(s.app.preset.interface == Some(2) && !warned(&s));
+        s.click("1: PLA");
+        assert!(s.app.preset.interface == Some(1) && warned(&s));
+        s.click("0.2 mm gap");
+        assert!(s.app.preset.gap == Some(Gap::Break) && !warned(&s));
+        s.click("Z=0");
+        s.click("0.16");
+        assert_eq!(s.app.preset, Preset { interface: Some(1), gap: Some(Gap::Zero), layer: Some(0.16) });
+        s.click("Plates");
+        assert!(s.find("With interface filament 1, Z=0, 0.16 mm layers").is_some(), "{:?}", s.texts);
+        s.click("Options");
+        for now in ["As in project (2)", "As in project (0 mm)", "As in project (0.12 mm)"] {
+            s.click(now);
+        }
+        assert!(s.app.preset.is_empty());
     }
 
     #[test]
-    fn the_axis_can_be_picked_and_is_shown_with_the_run() {
+    fn presets_show_with_their_run_and_not_in_another_project() {
+        let mut s = screen_with_rotations();
+        let picked = Preset { interface: Some(1), gap: Some(Gap::Zero), layer: None };
+        let mut run = s.app.run.clone().unwrap();
+        run.info.report.preset = picked;
+        run.info.report.preset_notes = vec!["Supports may fuse.".into()];
+        assert_eq!(tested(&run.info), "plates 1, 2, interface filament 1, Z=0");
+        let ctx = s.ctx.clone();
+        s.app.recall(&ctx, run);
+        assert_eq!(s.app.preset, picked, "so that testing again repeats the run");
+        s.frame(vec![]);
+        s.frame(vec![]);
+        let shown = |s: &Screen| s.find("With interface filament 1, Z=0.").is_some() && s.find("Supports may fuse.").is_some();
+        assert!(shown(&s), "{:?}", s.texts);
+        s.app.choice = BASE.into();
+        s.frame(vec![]);
+        assert!(!shown(&s), "the current settings do not have them");
+
+        s.app.project = Some(sample::project(TWO_FILAMENTS));
+        let other = |s: &Screen| s.texts.iter().any(|t| t.0.starts_with("The results shown were made with other options"));
+        s.click("Options");
+        assert!(!other(&s));
+        s.click("0.2 mm gap");
+        assert!(other(&s));
+
+        let folder = tempfile::tempdir().unwrap();
+        s.app.open(&ctx, &sample::write(folder.path(), TWO_FILAMENTS, "", &[]));
+        assert!(s.app.project.is_some() && s.app.preset.is_empty());
+    }
+
+    #[test]
+    fn axes_can_be_picked_together_and_are_shown_with_the_run() {
         let mut s = screen();
         s.click("helmet");
-        s.app.project = Some(small_project());
+        s.app.project = Some(sample::project("{}"));
         s.click("Plates");
         assert_eq!(s.app.turning, Turning::default(), "one axis unless asked");
-        for turning in Turning::ALL {
-            s.click(turning.label());
-            assert_eq!(s.app.turning, turning);
+        let around = |list: &[Axis]| Turning::Around(Axes::of(list));
+        let [x, y, z] = Axis::ALL;
+        let both = "or X and Y together";
+        for (click, turning) in [
+            ("X", around(&[x])), ("Y", around(&[x, y])), ("Z", around(&[x, y, z])), ("X", around(&[y, z])),
+            (both, Turning::Both), (both, Turning::Both), ("Z", around(&[z])), ("Z", around(&[z])),
+        ] {
+            s.click(click);
+            assert_eq!(s.app.turning, turning, "after {click}");
         }
         let info = |turning| store::Info { project: PathBuf::new(), created: String::new(), plates: vec![1], report: Report { turning, ..Default::default() } };
         assert_eq!(tested(&info(None)), "plate 1");
-        assert_eq!(tested(&info(Some(Turning::Both))), "plate 1, around X and Y");
+        assert_eq!(tested(&info(Some(Turning::Both))), "plate 1, around X and Y together");
+        assert_eq!(tested(&info(Some(around(&Axis::ALL)))), "plate 1, around X, Y or Z");
     }
 
     #[test]

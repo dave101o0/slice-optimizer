@@ -14,6 +14,8 @@ use crate::orient::Rotation;
 const SETTINGS: &str = "Metadata/project_settings.config";
 const MODEL: &str = "Metadata/model_settings.config";
 const SCENE: &str = "3D/3dmodel.model";
+/// Where Orca keeps layer heights that differ along a part.
+const LAYER_FILES: [&str; 2] = ["Metadata/layer_heights_profile.txt", "Metadata/layer_config_ranges.xml"];
 
 pub type Changes = Vec<(String, String)>;
 /// Settings for the parts on some plates only.
@@ -39,6 +41,19 @@ pub struct Part {
     pub triangles: Vec<[u32; 3]>,
 }
 
+/// A filament as set up in the project.
+pub struct Filament {
+    /// Counted from 1, as in Orca.
+    pub number: u32,
+    /// Such as PLA.
+    pub kind: String,
+    pub name: String,
+    /// Such as `#F0BE02`. Empty if the project does not say.
+    pub color: String,
+    /// Marked as support material.
+    pub support: bool,
+}
+
 #[derive(Clone)]
 pub struct Project {
     pub path: PathBuf,
@@ -46,6 +61,10 @@ pub struct Project {
     settings: Value,
     /// Modifiers and similar helpers that are not printed.
     helpers: HashSet<(String, String)>,
+    /// (part name, setting) for each setting that a part has a value of its own for.
+    own_settings: Vec<(String, String)>,
+    /// Whether some layer heights differ along a part.
+    pub layers_vary: bool,
 }
 
 fn read(zip: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
@@ -112,7 +131,19 @@ impl Project {
             .filter(|(_, p)| p.attribute("subtype").is_some_and(|s| s != "normal_part"))
             .map(|(o, p)| (o.attribute("id").unwrap_or("").into(), p.attribute("id").unwrap_or("").into()))
             .collect();
-        Ok(Self { path: path.to_path_buf(), plates, settings, helpers })
+        let own_settings = root
+            .children()
+            .filter(|n| n.has_tag_name("object"))
+            .flat_map(|o| o.children().filter(|n| n.has_tag_name("metadata")).map(move |m| (o, m)))
+            .filter_map(|(o, m)| Some((meta(o, "name"), m.attribute("key")?.to_string())))
+            .collect();
+        let layers_vary = LAYER_FILES.iter().any(|f| read(&mut zip, f).is_some_and(|d| !d.trim_ascii().is_empty()));
+        Ok(Self { path: path.to_path_buf(), plates, settings, helpers, own_settings, layers_vary })
+    }
+
+    /// The parts that have their own value for a setting, so a change for the whole project misses them.
+    pub fn parts_with_own(&self, key: &str) -> Vec<&str> {
+        self.own_settings.iter().filter(|s| s.1 == key).map(|s| s.0.as_str()).collect()
     }
 
     /// The parts on a plate with their meshes, in the order the slicer handles them.
@@ -174,6 +205,30 @@ impl Project {
         }
     }
 
+    /// Every entry of a setting. One that is not a list gives a single entry.
+    pub fn list(&self, key: &str) -> Vec<&str> {
+        match self.settings.get(key) {
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+            value => value.and_then(Value::as_str).into_iter().collect(),
+        }
+    }
+
+    pub fn filaments(&self) -> Vec<Filament> {
+        let [names, colors, support] = ["filament_settings_id", "filament_colour", "filament_is_support"].map(|k| self.list(k));
+        let text = |list: &[&str], i: usize| list.get(i).copied().unwrap_or("").to_string();
+        let filament = |(i, kind): (usize, &str)| Filament {
+            number: i as u32 + 1, kind: kind.into(), name: text(&names, i), color: text(&colors, i), support: text(&support, i) == "1",
+        };
+        self.list("filament_type").into_iter().enumerate().map(filament).collect()
+    }
+
+    /// This project as it reads with some settings changed. The file stays as it is.
+    pub fn with(&self, changes: &Changes) -> Self {
+        let mut changed = self.clone();
+        set_values(&mut changed.settings, changes);
+        changed
+    }
+
     pub fn number(&self, key: &str) -> Option<f64> {
         self.setting(key)?.trim_end_matches('%').parse().ok()
     }
@@ -217,13 +272,7 @@ impl Project {
         if !scripts && self.has_scripts() {
             settings["post_process"] = Value::Array(vec![]);
         }
-        for (key, value) in changes {
-            let new = Value::String(value.clone());
-            settings[key.as_str()] = match settings.get(key) {
-                Some(Value::Array(old)) => Value::Array(vec![new; old.len().max(1)]),
-                _ => new,
-            };
-        }
+        set_values(&mut settings, changes);
         // Lets Orca show the changed settings as modified instead of resetting them.
         if let Some(Value::Array(list)) = settings.get_mut("different_settings_to_system") {
             if let Some(Value::String(first)) = list.first_mut() {
@@ -270,6 +319,17 @@ impl Project {
         }
         out.finish()?;
         Ok(())
+    }
+}
+
+/// Change some settings. One that is a list gets the value in every entry.
+fn set_values(settings: &mut Value, changes: &Changes) {
+    for (key, value) in changes {
+        let new = Value::String(value.clone());
+        settings[key.as_str()] = match settings.get(key) {
+            Some(Value::Array(old)) => Value::Array(vec![new; old.len().max(1)]),
+            _ => new,
+        };
     }
 }
 
@@ -399,9 +459,63 @@ fn place_items(scene: &str, rotations: &[Rotation]) -> Option<String> {
     (placed == rotations.len()).then_some(out)
 }
 
+/// Small projects to test with, here and in the modules below.
+#[cfg(test)]
+pub mod sample {
+    use super::*;
+
+    /// One plate with one part, and these settings.
+    pub fn project(settings: &str) -> Project {
+        project_with(settings, "", &[])
+    }
+
+    /// The same, with these entries on the part and these other files.
+    pub fn project_with(settings: &str, part: &str, files: &[(&str, &str)]) -> Project {
+        let folder = tempfile::tempdir().unwrap();
+        Project::load(&write(folder.path(), settings, part, files)).unwrap()
+    }
+
+    /// The same, as a file that is still there afterwards.
+    pub fn write(folder: &Path, settings: &str, part: &str, files: &[(&str, &str)]) -> PathBuf {
+        let path = folder.join("small.3mf");
+        let model = format!(r#"<config><object id="1">{part}</object><plate><metadata key="plater_id" value="1"/><model_instance>
+            <metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate></config>"#);
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        for (name, text) in [(SETTINGS, settings), (MODEL, &model)].iter().chain(files) {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filaments_are_read_even_when_details_are_missing() {
+        let p = sample::project(r##"{"filament_type": ["PLA", "PETG"], "filament_is_support": ["1"], "filament_colour": ["#FFFFFF"]}"##);
+        let list: Vec<_> = p.filaments().into_iter().map(|f| (f.number, f.kind, f.color, f.support)).collect();
+        assert_eq!(list, [(1, "PLA".into(), "#FFFFFF".into(), true), (2, "PETG".into(), String::new(), false)]);
+        assert!(sample::project("{}").filaments().is_empty());
+        assert_eq!(sample::project(r#"{"filament_type": "PLA"}"#).filaments().len(), 1, "not a list");
+    }
+
+    #[test]
+    fn a_changed_project_reads_differently_but_the_original_does_not() {
+        let p = sample::project(r#"{"a": "1", "b": ["1", "2"]}"#);
+        let changed = p.with(&[("a", "3"), ("b", "4"), ("c", "5")].map(|(k, v)| (k.to_string(), v.to_string())).into());
+        assert_eq!((changed.setting("a"), changed.list("b"), changed.list("c")), (Some("3"), vec!["4", "4"], vec!["5"]));
+        assert_eq!((p.setting("a"), p.list("b"), p.list("c")), (Some("1"), vec!["1", "2"], vec![]));
+    }
+
+    #[test]
+    fn layers_vary_only_when_the_file_says_something() {
+        let vary = |text| sample::project_with("{}", "", &[(LAYER_FILES[0], text)]).layers_vary;
+        assert!(vary("object_id=1|0;0.2") && !vary(" \n") && !sample::project("{}").layers_vary);
+    }
 
     const SCENE: &str = r#"<resources><object id="1" type="model"><mesh><vertices>
         <vertex x="1" y="2" z="3"/></vertices></mesh></object><object id="12"><components>

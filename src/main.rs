@@ -6,6 +6,7 @@ mod engine;
 mod gcode;
 mod hold;
 mod orient;
+mod preset;
 mod preview;
 mod project;
 mod store;
@@ -16,13 +17,18 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 use engine::Event;
-use orient::Turning;
+use orient::{Axes, Axis, Turning};
+use preset::{Gap, Preset};
 
 /// Orca Optimizer.  With no options it opens the window.
 ///   orca-optimizer [project.3mf] [--start]
 ///   orca-optimizer --cli project.3mf [--plates 1,3] [--jobs N] [--orca PATH]
-///                  [--turn x|y|z|xy] [--rotation best|now|ID] [--export balanced --to FOLDER]
-/// `--turn` is the axis to turn the parts around, X if not given. `xy` tilts them around both.
+///                  [--turn x,y,z|xy] [--interface N] [--gap 0|0.2] [--layer 0.16]
+///                  [--rotation best|now|ID] [--export balanced --to FOLDER]
+/// `--turn` is one axis or several to turn the parts around, one at a time: `x`, or `x,y,z`. It is
+/// X if not given. `xy`, without a comma, tilts them around both at once.
+/// `--interface` is the filament where supports touch the part, `--gap` the space between them in
+/// mm, and `--layer` the layer height. Without them the project decides.
 /// Options are made for `--rotation`: the best one tried on each plate, the plates as they are,
 /// or a rotation from the list.
 fn main() -> eframe::Result {
@@ -35,7 +41,8 @@ fn main() -> eframe::Result {
         let plates = value("--plates").map(|p| p.split(',').filter_map(|n| n.trim().parse().ok()).collect());
         let jobs = value("--jobs").and_then(|n| n.parse().ok()).unwrap_or_else(engine::default_threads);
         let export = value("--export").zip(value("--to").map(PathBuf::from));
-        let done = turning(value("--turn").as_deref()).and_then(|t| cli(file, plates, t, orca, jobs, value("--rotation"), export));
+        let picked = || Ok((turning(value("--turn").as_deref())?, preset(value("--interface"), value("--gap"), value("--layer"))?));
+        let done = picked().and_then(|(t, p)| cli(file, plates, t, p, orca, jobs, value("--rotation"), export));
         if let Err(error) = done {
             println!("Error: {error}");
             std::process::exit(1);
@@ -60,12 +67,37 @@ fn main() -> eframe::Result {
 /// The rotations to try, as typed on the command line.
 fn turning(word: Option<&str>) -> Result<Turning, String> {
     let Some(word) = word else { return Ok(Turning::default()) };
-    let same = |t: &Turning| t.label().to_lowercase().replace(" and ", "") == word.to_lowercase();
-    Turning::ALL.into_iter().find(same).ok_or(format!("--turn can be x, y, z or xy, not {word}"))
+    if word.eq_ignore_ascii_case("xy") {
+        return Ok(Turning::Both);
+    }
+    let axis = |name: &str| Axis::ALL.into_iter().find(|a| a.label().eq_ignore_ascii_case(name.trim()));
+    let axes: Option<Vec<Axis>> = word.split(',').map(axis).collect();
+    axes.map(|list| Turning::Around(Axes::of(&list)))
+        .ok_or(format!("--turn can be x, y or z, several of them such as x,y,z, or xy, not {word}"))
 }
 
+/// The settings to use everywhere, as typed on the command line.
+fn preset(interface: Option<String>, gap: Option<String>, layer: Option<String>) -> Result<Preset, String> {
+    let number = |flag: &str, word: Option<String>| match word {
+        None => Ok(None),
+        Some(w) => w.parse::<f64>().map(Some).map_err(|_| format!("{flag} has to be a number, not {w}")),
+    };
+    let interface = match interface {
+        None => None,
+        Some(w) => Some(w.parse().map_err(|_| format!("--interface has to be the number of a filament, not {w}"))?),
+    };
+    let gap = match number("--gap", gap)? {
+        None => None,
+        Some(0.0) => Some(Gap::Zero),
+        Some(0.2) => Some(Gap::Break),
+        Some(other) => return Err(format!("--gap can be 0 or 0.2, not {other}")),
+    };
+    Ok(Preset { interface, gap, layer: number("--layer", layer)? })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cli(
-    file: Option<PathBuf>, plates: Option<Vec<u32>>, turning: Turning, orca: Option<PathBuf>, jobs: usize,
+    file: Option<PathBuf>, plates: Option<Vec<u32>>, turning: Turning, preset: Preset, orca: Option<PathBuf>, jobs: usize,
     rotation: Option<String>, export: Option<(String, PathBuf)>,
 ) -> Result<(), String> {
     let file = file.ok_or("give a .3mf project")?;
@@ -74,7 +106,7 @@ fn cli(
     let plates = plates.unwrap_or_else(|| project.plates.iter().map(|p| p.number).collect());
     let stop = || Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
-    engine::start(file, plates.clone(), turning, orca.clone(), jobs, stop(), tx);
+    engine::start(file, plates.clone(), turning, preset, orca.clone(), jobs, stop(), tx);
     let (run, message) = wait(rx)?;
     println!("{message}");
     let mut run = run.ok_or("nothing was measured")?;
@@ -113,6 +145,12 @@ fn cli(
                 println!("   {note}");
             }
         }
+    }
+    if !report.preset.is_empty() {
+        println!("\nAll but the current settings have: {}", report.preset.text());
+    }
+    for note in &report.preset_notes {
+        println!("   {note}");
     }
     println!("\nRotations tried, with full support (--export ID)");
     for trial in &report.trials {
@@ -211,12 +249,28 @@ mod tests {
 
     #[test]
     fn the_axis_is_read_from_the_command_line() {
-        use orient::Axis;
         let read = |w| turning(Some(w)).ok();
+        let around = |list: &[Axis]| Some(Turning::Around(Axes::of(list)));
         assert_eq!(turning(None), Ok(Turning::default()));
-        assert_eq!([read("x"), read("Y"), read("z")], [Axis::X, Axis::Y, Axis::Z].map(|a| Some(Turning::Around(a))));
-        assert_eq!(read("xy"), Some(Turning::Both));
-        assert!(["", "yx", "x y", "a"].iter().all(|w| read(w).is_none()));
+        assert_eq!([read("x"), read("Y"), read("z")], Axis::ALL.map(|a| around(&[a])));
+        assert_eq!([read("x,y"), read("Z, x"), read("x,y,z")], [around(&[Axis::X, Axis::Y]), around(&[Axis::X, Axis::Z]), around(&Axis::ALL)]);
+        assert_eq!(read("x,x"), around(&[Axis::X]));
+        assert_eq!([read("xy"), read("XY")], [Some(Turning::Both); 2], "without a comma it is both at once");
+        assert!(["", ",", "x,", "x,a", "xyz", "yx", "x y", "a"].iter().all(|w| read(w).is_none()));
+    }
+
+    #[test]
+    fn a_preset_is_read_from_the_command_line() {
+        let read = |a: &str, b: &str, c: &str| {
+            let word = |w: &str| (!w.is_empty()).then(|| w.to_string());
+            preset(word(a), word(b), word(c))
+        };
+        assert_eq!(read("", "", ""), Ok(Preset::default()));
+        assert_eq!(read("4", "0", "0.16"), Ok(Preset { interface: Some(4), gap: Some(Gap::Zero), layer: Some(0.16) }));
+        assert_eq!(read("", "0.2", "0.2").unwrap().gap, Some(Gap::Break));
+        for (a, b, c) in [("two", "", ""), ("-1", "", ""), ("", "0.1", ""), ("", "z", ""), ("", "", "thin")] {
+            assert!(read(a, b, c).is_err(), "{a}{b}{c}");
+        }
     }
 
     #[test]

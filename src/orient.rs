@@ -31,11 +31,80 @@ pub enum Axis {
     Z,
 }
 
+impl Axis {
+    pub const ALL: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Axis::X => "X",
+            Axis::Y => "Y",
+            Axis::Z => "Z",
+        }
+    }
+}
+
+/// One or more axes, in the order of `Axis::ALL`. Stored as a list. Runs from 0.7 and 0.8 have
+/// a single name instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredAxes", into = "Vec<Axis>")]
+pub struct Axes([bool; 3]);
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredAxes {
+    One(Axis),
+    Several(Vec<Axis>),
+}
+
+impl From<StoredAxes> for Axes {
+    fn from(stored: StoredAxes) -> Self {
+        match stored {
+            StoredAxes::One(axis) => Axes::of(&[axis]),
+            StoredAxes::Several(list) => Axes::of(&list),
+        }
+    }
+}
+
+impl From<Axes> for Vec<Axis> {
+    fn from(axes: Axes) -> Self {
+        axes.list()
+    }
+}
+
+impl Axes {
+    pub fn of(list: &[Axis]) -> Self {
+        Axes(Axis::ALL.map(|axis| list.contains(&axis)))
+    }
+
+    pub fn has(self, axis: Axis) -> bool {
+        self.0[axis as usize]
+    }
+
+    pub fn list(self) -> Vec<Axis> {
+        Axis::ALL.into_iter().filter(|axis| self.has(*axis)).collect()
+    }
+
+    /// With this axis added, or taken out. The last one stays, or there would be nothing to try.
+    fn toggled(mut self, axis: Axis) -> Self {
+        self.0[axis as usize] = !self.has(axis) || self.list().len() == 1;
+        self
+    }
+
+    /// "X, Y or Z": each rotation is around one of them.
+    fn label(self) -> String {
+        let names: Vec<&str> = self.list().into_iter().map(Axis::label).collect();
+        match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => names.concat(),
+        }
+    }
+}
+
 /// Which rotations a run tries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Turning {
-    /// All the way round one axis, in steps of `AXIS_STEP`.
-    Around(Axis),
+    /// All the way round each of these axes, one at a time, in steps of `AXIS_STEP`.
+    Around(Axes),
     /// Around X and Y together, in each of `STEPS`, and onto every flat side.
     Both,
 }
@@ -43,20 +112,28 @@ pub enum Turning {
 impl Default for Turning {
     /// One axis is easy to repeat in Orca, and the user prefers it over two.
     fn default() -> Self {
-        Turning::Around(Axis::X)
+        Turning::Around(Axes::of(&[Axis::X]))
     }
 }
 
 impl Turning {
-    pub const ALL: [Turning; 4] =
-        [Turning::Around(Axis::X), Turning::Around(Axis::Y), Turning::Around(Axis::Z), Turning::Both];
+    /// Whether the parts are turned all the way round this axis alone.
+    pub fn is_around(self, axis: Axis) -> bool {
+        matches!(self, Turning::Around(axes) if axes.has(axis))
+    }
 
-    pub fn label(self) -> &'static str {
+    /// After a click on this axis. From tilting around two at once, it starts with this one.
+    pub fn toggled(self, axis: Axis) -> Self {
+        Turning::Around(match self {
+            Turning::Around(axes) => axes.toggled(axis),
+            Turning::Both => Axes::of(&[axis]),
+        })
+    }
+
+    pub fn label(self) -> String {
         match self {
-            Turning::Around(Axis::X) => "X",
-            Turning::Around(Axis::Y) => "Y",
-            Turning::Around(Axis::Z) => "Z",
-            Turning::Both => "X and Y",
+            Turning::Around(axes) => axes.label(),
+            Turning::Both => "X and Y together".into(),
         }
     }
 }
@@ -83,7 +160,7 @@ impl Source {
         match self {
             Source::Flat => "On a flat side".into(),
             Source::Step(degrees) => format!("Steps of {degrees}\u{b0} around X and Y"),
-            Source::Around(axis) => format!("Steps of {AXIS_STEP}\u{b0} around {}", Turning::Around(axis).label()),
+            Source::Around(axis) => format!("Steps of {AXIS_STEP}\u{b0} around {}", axis.label()),
             Source::Slicer => "Orca's own suggestion".into(),
             Source::Mixed => "The best way up of each part together".into(),
             Source::AroundZ => "The best ones, turned around Z".into(),
@@ -606,6 +683,41 @@ mod tests {
             }
         }
         assert_eq!(AXIS_TURNS * AXIS_STEP, 360 - AXIS_STEP, "a whole turn is the part as it is");
+    }
+
+    #[test]
+    fn any_axes_can_be_picked_together_but_never_none() {
+        let around = |list: &[Axis]| Turning::Around(Axes::of(list));
+        let [x, y, z] = Axis::ALL;
+        assert_eq!(Turning::default(), around(&[x]));
+        assert_eq!(around(&[x]).toggled(x), around(&[x]), "the last one stays");
+        assert_eq!(around(&[x]).toggled(z), around(&[x, z]));
+        assert_eq!(around(&[x, z]).toggled(x), around(&[z]));
+        assert_eq!(around(&[x, y, z]).toggled(y), around(&[x, z]));
+        assert_eq!(Turning::Both.toggled(y), around(&[y]));
+        assert!(!Axis::ALL.into_iter().any(|a| Turning::Both.is_around(a)));
+        assert_eq!(Axis::ALL.map(|a| around(&[x, z]).is_around(a)), [true, false, true]);
+        assert_eq!(Axes::of(&[z, x, z]).list(), [x, z], "in order, and each once");
+    }
+
+    #[test]
+    fn axes_read_as_a_choice_and_two_at_once_do_not() {
+        let label = |list: &[Axis]| Turning::Around(Axes::of(list)).label();
+        assert_eq!(label(&[Axis::Y]), "Y");
+        assert_eq!(label(&[Axis::X, Axis::Y]), "X or Y");
+        assert_eq!(label(&Axis::ALL), "X, Y or Z");
+        assert_eq!(Turning::Both.label(), "X and Y together");
+    }
+
+    #[test]
+    fn axes_of_older_runs_still_open() {
+        let read = |text: &str| serde_json::from_str::<Turning>(text).unwrap();
+        assert_eq!(read(r#"{"Around":"Y"}"#), Turning::Around(Axes::of(&[Axis::Y])));
+        assert_eq!(read(r#""Both""#), Turning::Both);
+        for list in [&[Axis::Z][..], &[Axis::X, Axis::Y], &Axis::ALL] {
+            let turning = Turning::Around(Axes::of(list));
+            assert_eq!(read(&serde_json::to_string(&turning).unwrap()), turning);
+        }
     }
 
     #[test]

@@ -41,3 +41,10 @@ The rows for 2026-12-25 were written at the end of that day, from the conversati
 | D33 | 2026-12-26 | Around one axis, change nothing else: no turn around Z, no flat sides, no suggestion from Orca | Each needs a second axis | Agent | Active |
 | D34 | 2026-12-26 | Mark parts that stand on supports alone and never call them sturdy, but leave the order as it is | 4 of the 5 best around X did, and their score rests on a guess. Changing what is picked is left to the user | Agent | Active |
 | D35 | 2026-12-26 | Stop slicing after Windows crashed, until the user agrees | It crashed during a run. Another crash could cost unsaved work, and drive G: needs repair | Agent | Active |
+| D36 | 2026-12-26 | An **Options** tab to pick the support interface filament, Z=0 and the layer height as presets | User request | User | Active |
+| D37 | 2026-12-26 | Slice everything but the current settings with the presets, and let no option change them again | The user picked them, and the comparison should show what they do | Agent | Active |
+| D38 | 2026-12-26 | Z=0 means a top and bottom distance of 0 and an interface spacing of 0. Offer a 0.2 mm gap next to it | The user's own "z=0" profiles have these values. Ordinary filament needs a gap | Agent | Active |
+| D39 | 2026-12-26 | Warn, but don't refuse, when Z=0 is used with filament that isn't marked as support material | Supports may fuse to the part, but some plastics don't stick to each other, and the app can't tell | Agent | Active |
+| D40 | 2026-12-26 | Clear the presets when another project is opened | The same filament number can be something else there | Agent | Active |
+| D41 | 2026-12-26 | Let X, Y and Z be picked in any combination, and slice every 15° around each on its own as one set. The 5 best are of the whole set | User request. The agent read "as a set" this way, because every combination of three angles would be 13,823 slices | User, reading by agent | Active |
+| D42 | 2026-12-26 | Keep X and Y together as a separate choice that replaces the single axes, and always leave one axis picked | It is a different search, and with nothing picked there is nothing to try | Agent | Active |

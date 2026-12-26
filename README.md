@@ -5,7 +5,7 @@ It slices variations of your project with the slicer already on the computer,
 measures each one, and lets you save the best as a new project. The original file
 is never changed and nothing is sent to the printer.
 
-Version 0.7.0. None of its suggestions has been printed successfully yet, so look each one
+Version 0.9.0. None of its suggestions has been printed successfully yet, so look each one
 over in Orca's preview and watch the first layers. See [backlog.md](backlog.md) for what is
 open and [docs/design.md](docs/design.md) for how it works.
 
@@ -13,8 +13,11 @@ open and [docs/design.md](docs/design.md) for how it works.
 
 1. Save your project in Orca (`.3mf`).
 2. Double-click `run.cmd` and drop the project on the window.
-3. Tick the plates to include, choose what to **Turn around** and press **Try rotations**. **X** turns the
-   parts all the way round that one axis. **X and Y** tilts them around both, which takes longer.
+3. Tick the plates to include, choose what to **Turn around** and press **Try rotations**. Tick **X**, **Y** and
+   **Z** in any combination: the parts are turned all the way round each one, one axis at a time. **X and Y
+   together** tilts them around both at once instead.
+   To test with another support interface filament, Z=0 or another layer height, pick them under
+   [**Options**](#options-to-pick-first) first.
 4. Scroll through **Rotations tried** and click one. It appears next to your current settings
    in the preview, which stays in place while you scroll. Drag a picture to turn both, Ctrl +
    wheel to zoom. Pink is support interface: expect marks there.
@@ -49,15 +52,33 @@ the option keeps its warning.
 Anything within 0.4 mm above a support or the bed counts as held up. The check works from
 the sliced file, so it cannot tell how well your printer cools or bridges.
 
+## Options to pick first
+
+The **Options** tab has three presets for the next test. **As in project** leaves a setting alone.
+
+- **Support interface filament**: the filament where supports touch the part, one of those in your project.
+- **Between support and part**: **Z=0** has no gap and no space between the interface lines, for support
+  filament. **0.2 mm gap** is for supports in the part's own plastic.
+- **Layer height**: 0.08 to 0.28 mm, as far as your nozzle allows. Thicker is faster, with more visible lines.
+
+Every rotation and option is sliced with what you pick, and none of them changes it again. So with an interface
+filament or Z=0 picked, Balanced and Aggressive no longer drop the support filament. **Current** stays your project
+as it is, so you see what the presets gain. They go into the projects and G-code you save.
+
+With Z=0 and a filament that isn't marked as support material in Orca, the app warns that supports may fuse to the
+part. A part with its own value for one of these settings keeps it, and the app names it. Opening another project
+clears the presets, and opening a past run brings back the ones it used.
+
 ## Which way up, and how firmly it stands
 
-**Around X, Y or Z:** the app slices the plate at every 15 degrees around that axis, 23 rotations, and puts
-the 5 best on top: those with a hold of 1 or more first, then by time, supports and swaps. Fewer are shown if the rest
-may come loose easily or have a new problem. The other angles are listed below them. Only that axis
-changes, so in Orca you enter one angle. Angles count from how the part stands in your project, and
+**Around X, Y or Z:** the app slices the plate at every 15 degrees around each axis you tick, 23 rotations
+per axis, so all three take 69 slices of each plate and about three times as long as one. It puts the 5 best of
+them all on top: those with a hold of 1 or more first, then by time, supports and swaps. Fewer are shown if the rest
+may come loose easily or have a new problem. The other angles are listed below them, by axis. Each rotation is
+around one axis only, so in Orca you enter one angle for each part. Angles count from how the part stands in your project, and
 a flat side at an angle in between is missed. Turning around Z changes little about how firmly a part stands.
 
-**Around X and Y:** the app turns every part around both in steps of 90, 45, 30 and 15 degrees, and tries every
+**Around X and Y together:** the app turns every part around both in steps of 90, 45, 30 and 15 degrees, and tries every
 flat side it can stand on. It scores these directions from the shape alone, then slices the 5
 most promising of each step size, 5 flat sides, and the rotation Orca suggests. With several
 parts on a plate, it also combines the best way up of each. The best rotations are then sliced
@@ -137,9 +158,12 @@ last version that was built.
 ## Command line
 
     orca-optimizer --cli project.3mf [--plates 1,3] [--jobs N] [--orca PATH]
-                   [--turn x|y|z|xy] [--rotation best|now|ID] [--export balanced --to FOLDER]
+                   [--turn x,y,z|xy] [--interface N] [--gap 0|0.2] [--layer 0.16]
+                   [--rotation best|now|ID] [--export balanced --to FOLDER]
 
-`--turn` is what to turn around, X if you leave it out.
+`--turn` is what to turn around, X if you leave it out. Give one axis or several with commas, such as `x,y,z`, to try
+each on its own. `xy` without a comma tilts around both at once. `--interface`, `--gap` and `--layer` are the presets of the
+**Options** tab.
 Without `--rotation` it only tries the rotations and lists them with their IDs.
 
 ## What is in this folder
