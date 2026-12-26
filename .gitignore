@@ -1,0 +1,6 @@
+/target
+/orca-optimizer.exe
+/prints
+
+# Local settings with a private key. Never commit
+settings.local.json

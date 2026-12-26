@@ -1,0 +1,71 @@
+# Backlog
+
+Tick an item only when it's built **and** its tests pass. Add new work at the bottom of its section.
+
+**Pick up here:** print plate 1 with **Balanced** and record how it went. That shows whether the hold score can be
+trusted, and most of the open work depends on it.
+
+## For the user
+
+- [ ] Say which filament was in toolhead 4 for the failed print. The project expects matte yellow and the photo shows
+      translucent white. If it was the support filament, that alone could explain the failure, and the hold scale has to
+      be set again
+- [ ] Open `prints/200头-plate1-balanced.gcode` in Orca and look it over. Plates 2 and 4 are there too. Or make it yourself:
+      open `200头.3mf` in the app and press **Find faster settings**. Runs from before 0.4 don't have the hold check
+- [ ] Load the yellow in toolhead 4, clean the bed, print it, and watch the first centimetre
+- [ ] Don't print `200头-careful.3mf` again: its plate 1 is the one that failed. `200头-plate1-tilted.3mf` is better but
+      not sturdy by the new score (0.52), so prefer Balanced
+- [ ] Don't print plate 3 from the app yet: see **Fix first** below
+- [ ] Check plate 3: the helmet there is set to the support filament, about 20 g of it. If that's a mistake, change the
+      part's filament in Orca. Until then the export check stops that plate
+- [ ] Repair drive G:, where this project lives. Windows reports "Full Repair Needed". Close everything that uses it,
+      then run `chkdsk G: /f` as administrator
+- [ ] After the repair, delete the old copies in `C:\Users\David\OrcaOptimizer` and `C:\Users\David\OrcaScripts`. Orca
+      already uses the scripts on G:, in the profile `0.12 z=0 tree snapsupport`
+- [ ] Replace the GitHub token in Charting's `.claude/settings.local.json`: it was printed into this conversation
+- [x] Decide whether this folder becomes a Git repository. It is one now, at https://github.com/dave101o0/slice-optimizer
+- [ ] Decide whether `samples/failed-plate1.zip` goes on the public GitHub repository. It contains Creality's model
+      (CC BY-NC). Until then it is only on this computer, and `git add -A` would include it
+
+## Done
+
+- [x] Find the cause of the first crash: *No sparse layers*
+- [x] Scripts that stop Orca exporting a collision or wasted support filament
+- [x] App in Rust: several plates, 3D previews with the interface layers, past runs that can be sliced again
+- [x] Warn about plastic printed over air, and add support where it's needed
+- [x] Find ways up in 15° steps and on every flat face, not only Orca's own
+- [x] Measure how firmly each part stands, and warn when it may come loose
+- [x] Weigh swaps against stability for each plate, and drop the support filament where it pays
+- [x] Combine the best way up of each part on a plate
+- [x] Test projects that have post-processing scripts
+- [x] Full run of 0.4.0 on all four plates ([results](docs/design.md#results-on-the-test-project))
+- [x] Agent rules, design, decisions and session records
+
+## Next
+
+- [ ] **Fix first:** plate 3's helmet stands on supports alone and gets no warning. Careful and Balanced turn it to a
+      position with 2 mm² of its own on the bed, because support contact lifts its hold to 1.6. `shakiness` prefers a real
+      foot, but too weakly to change the pick. A position on its side with a hold of about 3.5 was among those sliced.
+      Decide whether a tall part needs a foot of its own to count as sturdy, or at least a warning
+- [ ] Careful barely saves time on the test project (10h05m, now 10h12m), because it keeps every swap. Decide whether it
+      should be shown when Balanced is as sturdy and much faster
+- [ ] Set the hold scale from real prints. `STURDY`, `SHAKY` and `SUPPORT_SHARE` in `src/hold.rs` rest on one failed
+      print. After each print, compare its score with how it went, and
+      add it to `samples/`
+- [ ] A way to note in the app how a print went, next to the past run. That gives the data for the item above
+- [ ] Install Rust properly on this computer. The copy used so far is in a temporary folder and may disappear
+- [ ] Try the 0.4.0 window by hand, and open a saved project with per-plate support in Orca. So far only tests and
+      drawn pictures of the window have been checked
+- [ ] Remove the import cycle between `project` and `orient` (move `Part` and `Rotation` to a module below both)
+- [ ] Remove the import cycle between `engine` and `store` (move `Report` and `Choice` below both)
+- [ ] A test that fails when a module uses one above it, as Charting has
+- [ ] Split `engine.rs`. At over 1,400 lines it slices, decides and exports
+
+## Later
+
+- [ ] Make room when a turned part would touch another part or the tower. Today that rotation is dropped
+- [ ] Combine rotations when two parts on a plate have the same name. Orca reports parts by name, so they're skipped
+- [ ] Warn when hand-painted supports turn with a part and may no longer be where they're needed
+- [ ] Weigh up where support marks show, so a face or visor stays clean
+- [ ] Try OrcaSlicer, macOS and Linux. Only Snapmaker Orca 2.4.3 on Windows has been tested
+- [ ] Remove `scripts/optimize_print.py` and `.bat`: the app replaces them

@@ -1,0 +1,104 @@
+
+                                              time  supp  sPLA total swap  air hold
+Current settings                       ALL  10h12m  15.8  43.9 136.8  735  203  0.1 
+                                        #1   4h30m  10.6  11.9  57.9  276    0  1.5 
+                                        #2     37m   0.5   1.1   7.2   26  203  0.4 
+                                        #3   4h35m   4.5  30.3  65.5  421    0  0.1 
+                                        #4     29m   0.2   0.5   6.2   12    0  5.3 
+Rotate every plate                     ALL   8h52m  11.2  41.9 123.2  629  311  1.3 
+                                        #1   3h13m   5.4   8.1  44.8  192    7  2.0 
+                                        #2     26m   0.5   0.6   5.4   10  295  1.3 
+                                        #3   4h46m   5.1  32.9  67.2  419    8  1.5 
+                                        #4     27m   0.2   0.3   5.8    8    0  5.3 
+Infill 10%                             ALL   9h59m  15.6  41.1 131.6  735  203  0.1 
+                                        #1   4h26m  10.5  11.9  55.9  276    0  1.5 
+                                        #2     36m   0.5   1.1   7.2   26  203  0.4 
+                                        #3   4h28m   4.4  27.6  62.4  421    0  0.1 
+                                        #4     29m   0.2   0.5   6.1   12    0  5.3 
+Prime volume 40                        ALL   9h29m  15.5  38.5 121.0  735  203  0.1 
+                                        #1   4h13m  10.4   9.2  51.8  276    0  1.5 
+                                        #2     35m   0.5   0.8   6.6   26  203  0.4 
+                                        #3   4h12m   4.5  28.1  56.8  421    0  0.1 
+                                        #4     28m   0.2   0.4   5.8   12    0  5.3 
+Prime volume 30                        ALL   8h58m  15.4  35.2 110.6  735  203  0.1 
+                                        #1   4h01m  10.2   7.6  48.2  276    0  1.4 
+                                        #2     33m   0.5   0.7   6.0   26  203  0.4 
+                                        #3   3h56m   4.5  26.6  50.8  421    0  0.1 
+                                        #4     28m   0.2   0.3   5.6   12    0  5.3 
+Support angle 30                       ALL  10h09m  15.5  43.9 136.7  735  203  0.1 
+                                        #1   4h30m  10.5  11.9  57.8  276    0  1.4 
+                                        #2     37m   0.5   1.1   7.2   26  203  0.4 
+                                        #3   4h34m   4.4  30.3  65.4  421    0  0.1 
+                                        #4     29m   0.2   0.5   6.2   12    0  5.3 
+Support angle 25                       ALL  10h06m  15.3  43.9 136.4  735  203  0.1 
+                                        #1   4h27m  10.2  11.9  57.6  276    0  1.4 
+                                        #2     37m   0.5   1.1   7.2   26  203  0.4 
+                                        #3   4h34m   4.4  30.3  65.4  421    0  0.1 
+                                        #4     29m   0.2   0.5   6.2   12    0  5.3 
+Support angle 20                       ALL  10h01m  15.3  43.1 134.8  735  203  0.1 
+                                        #1   4h24m  10.2  11.9  56.9  276    0  1.4 
+                                        #2     37m   0.5   1.1   7.2   26  203  0.4 
+                                        #3   4h31m   4.4  29.5  64.5  421    0  0.1 
+                                        #4     29m   0.2   0.5   6.2   12    0  5.3 
+2 top interface layers                 ALL  10h04m  15.3  42.6 135.2  715  200  0.1 
+                                        #1   4h24m  10.2  11.0  56.6  262    0  1.5 
+                                        #2     36m   0.5   0.9   7.0   22  200  0.4 
+                                        #3   4h36m   4.4  30.3  65.7  423    0  0.1 
+                                        #4     28m   0.2   0.3   5.9    8    0  5.2 
+No bottom interface                    ALL  10h12m  15.9  43.9 137.1  735  203  0.1 
+                                        #1   4h31m  10.8  11.9  58.2  276    0  1.5 
+                                        #2     37m   0.5   1.1   7.2   26  203  0.4 
+                                        #3   4h35m   4.5  30.3  65.5  421    0  0.1 
+                                        #4     29m   0.2   0.5   6.2   12    0  5.3 
+Supports from bed only                 ALL  10h56m  21.6  46.5 148.4  793  286  0.1 
+                                        #1   4h52m  16.0  12.1  63.3  276    0  1.5 
+                                        #2     37m   0.5   1.2   7.4   28  203  0.4 
+                                        #3   4h57m   5.0  32.6  71.3  475   82  0.1 
+                                        #4     30m   0.2   0.6   6.3   14    0  5.2 
+No support filament (0.2 mm gap)       ALL   8h01m  14.6  30.2 103.6  421  201  0.1 
+                                        #1   2h40m   9.7   0.0  30.2    0    0  1.7 
+                                        #2     25m   0.5   0.0   4.1    0  201  0.4 
+                                        #3   4h34m   4.2  30.2  65.2  421    0  0.1 
+                                        #4     22m   0.2   0.0   4.1    0    0  5.2 
+Layer height 0.16                      ALL   7h24m  15.7  39.1 121.6  551  282  0.1 
+                                        #1   3h16m  10.5   9.6  51.5  210    0  1.6 
+                                        #2     27m   0.4   0.7   6.4   16  282  0.4 
+                                        #3   3h20m   4.6  28.6  58.2  319    0  0.1 
+                                        #4     21m   0.1   0.3   5.5    6    0  5.5 
+
+== Rotate only (--export rotate)      ALL  10h46m  16.8  48.1 141.2  765    2  1.5 
+                                        #1   4h18m   8.7  11.8  55.5  276    0  2.8 
+                                        #2     43m   2.0   1.3   8.1   24    0  2.0 
+                                        #3   5h18m   5.9  34.5  71.7  457    2  1.5 
+                                        #4     27m   0.2   0.3   5.8    8    0  5.3 
+   rotate plates: [1, 2, 3, 4]; more support on plates: [1, 2, 3]; no support filament on plates: []; settings: []
+
+== Careful (--export careful)         ALL  10h05m  17.1  41.8 125.2  767    2  1.5 
+                                        #1   4h05m   9.1   9.2  50.1  278    0  2.8 
+                                        #2     41m   2.0   1.1   7.6   24    0  2.0 
+                                        #3   4h52m   5.8  31.3  62.0  457    2  1.5 
+                                        #4     27m   0.2   0.3   5.5    8    0  5.3 
+   rotate plates: [1, 2, 3, 4]; more support on plates: [1, 2, 3]; no support filament on plates: []; settings: ["Prime volume 40"]
+
+== Balanced (--export balanced)       ALL   7h51m  16.2  28.4  92.4  457    2  1.6 
+                                        #1   2h29m   8.3   0.0  28.4    0    0  3.1 
+                                        #2     30m   1.8   0.0   5.1    0    0  1.8 
+                                        #3   4h31m   5.9  28.4  54.8  457    2  1.6 
+                                        #4     21m   0.2   0.0   4.0    0    0  5.3 
+   rotate plates: [1, 2, 3, 4]; more support on plates: [1, 2, 3]; no support filament on plates: [1, 2, 4]; settings: ["Prime volume 30", "2 top interface layers"]
+
+== Aggressive (--export aggressive)   ALL   4h31m   9.6  25.7  71.8  196   50  0.5 
+                                        #1   1h31m   4.4   0.0  25.0    0    0  0.5 
+                                        #2     22m   1.1   0.0   4.6    0   49  0.5 
+                                        #3   2h21m   4.0  25.7  38.2  196    1  0.5 
+                                        #4     17m   0.1   0.0   4.0    0    0  6.7 
+   rotate plates: [1, 2, 3]; more support on plates: [1]; no support filament on plates: [3]; settings: ["No support filament (0.2 mm gap)", "Layer height 0.16", "Prime volume 30", "2 top interface layers"]
+   Plate 2: about 49 mm² prints over air and may droop, worst at 0.8 mm height. Your current settings do this too.
+   Plate 1: UG06_H-5.stl is 55 mm tall with only 43 mm² of its own on the bed, so it may come loose.
+   Plate 2: UG06_H-2.stl is 7 mm tall with only 3 mm² of its own on the bed, so it may come loose. Your current settings are no better.
+   Plate 3: UG06_H-5.stl is 55 mm tall with only 43 mm² of its own on the bed, so it may come loose.
+
+Plate 3: 20.6 g of the parts themselves print in support filament. If that is not intended, change the part's filament in Orca.
+
+Stored in C:/Users/David/AppData/Local/Temp/claude/s/660598582362/scratchpad/v4/e4\OrcaOptimizer\runs\20261225-230327 (39.9 MB)
+Saved 200头-plate2-balanced.gcode, 200头-plate4-balanced.gcode, 200头-plate1-balanced.gcode, 200头-plate3-balanced.gcode in C:/Users/David/AppData/Local/Temp/claude/s/660598582362/scratchpad/v4/out3. Check it in Orca's preview before printing.

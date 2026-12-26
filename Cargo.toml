@@ -1,0 +1,25 @@
+[package]
+name = "orca-optimizer"
+version = "0.4.0"
+edition = "2021"
+description = "Finds faster, lower-support settings for Snapmaker Orca / OrcaSlicer projects"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 2

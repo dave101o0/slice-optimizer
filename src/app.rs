@@ -1,0 +1,1271 @@
+//! The window.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
+
+use crate::engine::{self, Choice, Event, Outcome, Report, Risk, BASE};
+use crate::gcode::Metrics;
+use crate::preview::{self, Camera, Preview, Show};
+use crate::project::Project;
+use crate::store::{self, Run};
+
+const GOOD: Color32 = Color32::from_rgb(70, 170, 105);
+const BAD: Color32 = Color32::from_rgb(215, 95, 80);
+const WARN: Color32 = Color32::from_rgb(205, 145, 45);
+
+pub fn duration(seconds: f64) -> String {
+    let minutes = (seconds / 60.0).round() as i64;
+    if minutes >= 60 { format!("{}h{:02}m", minutes / 60, minutes % 60) } else { format!("{minutes}m") }
+}
+
+fn change(new: f64, old: f64) -> String {
+    let minutes = ((new - old) / 60.0).round() as i64;
+    match minutes {
+        0 => "same".into(),
+        m if m < 0 => format!("-{}", duration(-m as f64 * 60.0)),
+        m => format!("+{}", duration(m as f64 * 60.0)),
+    }
+}
+
+fn area(mm2: f64) -> String {
+    format!("{mm2:.0} mm\u{b2}")
+}
+
+fn plate_list(plates: &[u32]) -> String {
+    let list = plates.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    format!("plate{} {list}", if plates.len() == 1 { "" } else { "s" })
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Work going on in the background.
+struct Busy {
+    events: Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+    done: usize,
+    total: usize,
+    text: String,
+    /// Measuring a project, as opposed to writing G-code.
+    testing: bool,
+}
+
+#[derive(PartialEq)]
+enum Tab {
+    Plates,
+    Runs,
+}
+
+type View = (PathBuf, Camera, Show, [usize; 2]);
+
+/// Loaded previews and the pictures drawn from them.
+#[derive(Default)]
+struct Pictures {
+    previews: HashMap<PathBuf, Option<Arc<Preview>>>,
+    drawn: HashMap<String, (View, TextureHandle)>,
+}
+
+impl Pictures {
+    /// Draw a preview into the named slot, reusing the last picture if nothing changed.
+    fn get(
+        &mut self, ctx: &egui::Context, slot: String, file: PathBuf, camera: Camera, show: Show, size: [usize; 2],
+    ) -> Option<TextureHandle> {
+        let preview = self
+            .previews
+            .entry(file.clone())
+            .or_insert_with_key(|f| Preview::load(f).map(Arc::new))
+            .clone()?;
+        let view = (file, camera, show, size);
+        if let Some((old, texture)) = self.drawn.get(&slot) {
+            if *old == view {
+                return Some(texture.clone());
+            }
+        }
+        let pixels = preview::render(&preview, camera, show, size[0], size[1]);
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+        let texture = match self.drawn.remove(&slot) {
+            Some((_, mut texture)) => {
+                texture.set(image, Default::default());
+                texture
+            }
+            None => ctx.load_texture(&slot, image, Default::default()),
+        };
+        self.drawn.insert(slot, (view, texture.clone()));
+        Some(texture)
+    }
+}
+
+pub struct App {
+    tab: Tab,
+    project: Option<Project>,
+    selected: BTreeSet<u32>,
+    plate_icons: BTreeMap<u32, TextureHandle>,
+    orca: Option<PathBuf>,
+    threads: usize,
+    busy: Option<Busy>,
+    /// The run on screen, which may still be in progress.
+    run: Option<Run>,
+    runs: Vec<Run>,
+    run_icons: HashMap<PathBuf, Option<TextureHandle>>,
+    confirm_delete: Option<PathBuf>,
+    /// None shows all plates together.
+    view: Option<u32>,
+    preview_plate: u32,
+    choice: String,
+    camera: Camera,
+    show: Show,
+    pictures: Pictures,
+    saved: BTreeMap<String, PathBuf>,
+    message: Option<(Color32, String)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, file: Option<PathBuf>, orca: Option<PathBuf>, start: bool) -> Self {
+        load_system_font(&cc.egui_ctx);
+        let remembered = cc.storage.and_then(|s| s.get_string("orca")).map(PathBuf::from).filter(|p| p.is_file());
+        let mut app = Self::with(store::list(), orca.or(remembered).or_else(engine::find_orca));
+        if let Some(file) = file {
+            app.open(&cc.egui_ctx, &file);
+            if start {
+                app.start();
+            }
+        }
+        app
+    }
+
+    fn with(runs: Vec<Run>, orca: Option<PathBuf>) -> Self {
+        Self {
+            tab: if !runs.is_empty() { Tab::Runs } else { Tab::Plates },
+            project: None,
+            selected: BTreeSet::new(),
+            plate_icons: BTreeMap::new(),
+            orca,
+            threads: engine::default_threads(),
+            busy: None,
+            run: None,
+            runs,
+            run_icons: HashMap::new(),
+            confirm_delete: None,
+            view: None,
+            preview_plate: 0,
+            choice: BASE.into(),
+            camera: Camera::default(),
+            show: Show::default(),
+            pictures: Pictures::default(),
+            saved: BTreeMap::new(),
+            message: None,
+        }
+    }
+
+    fn fail(&mut self, text: impl Into<String>) {
+        self.message = Some((BAD, text.into()));
+    }
+
+    fn clear_results(&mut self) {
+        self.run = None;
+        self.view = None;
+        self.preview_plate = 0;
+        self.choice = BASE.into();
+        self.pictures = Pictures::default();
+        self.saved.clear();
+        self.message = None;
+    }
+
+    fn set_project(&mut self, ctx: &egui::Context, project: Project) {
+        self.selected = project.plates.iter().map(|p| p.number).collect();
+        self.plate_icons = project
+            .plates
+            .iter()
+            .filter_map(|p| {
+                let image = image::load_from_memory(p.thumbnail.as_ref()?).ok()?.thumbnail(128, 128);
+                Some((p.number, texture(ctx, &format!("plate{}", p.number), image)))
+            })
+            .collect();
+        self.project = Some(project);
+    }
+
+    fn open(&mut self, ctx: &egui::Context, path: &Path) {
+        match Project::load(path) {
+            Ok(project) => {
+                self.clear_results();
+                self.set_project(ctx, project);
+                self.tab = Tab::Plates;
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Bring back a stored run.
+    fn recall(&mut self, ctx: &egui::Context, run: Run) {
+        self.clear_results();
+        let original = &run.info.project;
+        let copy = run.project_copy();
+        let note = match (std::fs::read(original), std::fs::read(&copy)) {
+            (Ok(a), Ok(b)) if a == b => None,
+            (Ok(_), Ok(_)) => Some("The project has changed since this run. Options here still use the version that was tested."),
+            (Err(_), Ok(_)) => Some("The original project has moved or been deleted. The stored copy is used instead."),
+            (_, Err(_)) => Some("This run's copy of the project is missing, so its options cannot be saved or sliced."),
+        };
+        match Project::load(original).or_else(|_| Project::load(&copy)) {
+            Ok(project) => {
+                self.set_project(ctx, project);
+                self.selected.retain(|p| run.info.plates.contains(p));
+            }
+            Err(_) => self.project = None,
+        }
+        self.message = note.map(|n| (WARN, n.to_string()));
+        self.choice = best_choice(&run.info.report);
+        self.run = Some(run);
+    }
+
+    fn start(&mut self) {
+        let (Some(project), Some(orca)) = (&self.project, self.orca.clone()) else { return };
+        let file = project.path.clone();
+        // Pick up anything saved in Orca since the project was opened.
+        let plates: Vec<u32> = match Project::load(&file) {
+            Ok(p) => p.plates.iter().map(|p| p.number).filter(|n| self.selected.contains(n)).collect(),
+            Err(e) => return self.fail(e),
+        };
+        if plates.is_empty() {
+            return self.fail("The selected plates are no longer in this project. Open it again.");
+        }
+        self.clear_results();
+        let threads = self.threads;
+        self.work(true, |cancel, events| engine::start(file, plates, orca, threads, cancel, events));
+    }
+
+    fn work(&mut self, testing: bool, begin: impl FnOnce(Arc<AtomicBool>, std::sync::mpsc::Sender<Event>)) {
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        begin(cancel.clone(), tx);
+        self.busy = Some(Busy { events: rx, cancel, done: 0, total: 1, text: String::new(), testing });
+    }
+
+    fn poll(&mut self) {
+        let Some(busy) = &mut self.busy else { return };
+        let mut finished = None;
+        for event in busy.events.try_iter() {
+            match event {
+                Event::Progress { done, total, text } => (busy.done, busy.total, busy.text) = (done, total, text),
+                Event::Update(run) => self.run = Some(*run),
+                Event::Finished(result) => finished = Some(result),
+            }
+        }
+        let Some(result) = finished else { return };
+        let testing = busy.testing;
+        self.busy = None;
+        match result {
+            Ok(text) => {
+                self.message = (!text.is_empty()).then_some((if testing { WARN } else { GOOD }, text));
+                if testing {
+                    self.runs = store::list();
+                    if let Some(run) = &self.run {
+                        self.choice = best_choice(&run.info.report);
+                    }
+                }
+            }
+            Err(e) => {
+                if testing {
+                    self.clear_results(); // an unfinished run is not stored
+                }
+                self.message = Some((if e == "Stopped." { WARN } else { BAD }, e));
+            }
+        }
+    }
+
+    fn save_project(&mut self, run: &Run, choice: &Choice) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Orca project", &["3mf"])
+            .set_file_name(format!("{}-{}.3mf", run.name(), choice.name.to_lowercase().replace([' ', '(', ')'], "-")));
+        if let Some(folder) = run.info.project.parent().filter(|f| f.is_dir()) {
+            dialog = dialog.set_directory(folder);
+        }
+        let Some(target) = dialog.save_file() else { return };
+        if same_file(&target, &run.info.project) {
+            return self.fail("Choose a different name so the original project is kept.");
+        }
+        let placements = run.info.report.placements(choice);
+        match Project::load(&run.project_copy()).and_then(|p| p.save_copy(&target, &choice.changes, &choice.support, &placements)) {
+            Ok(()) => {
+                self.message = Some((GOOD, format!("Saved {}", target.display())));
+                self.saved.insert(choice.id.clone(), target);
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn save_gcode(&mut self, run: &Run, choice: &Choice) {
+        let Some(orca) = self.orca.clone() else { return self.fail("Orca was not found.") };
+        let mut dialog = rfd::FileDialog::new().set_title("Folder for the G-code");
+        if let Some(folder) = run.info.project.parent().filter(|f| f.is_dir()) {
+            dialog = dialog.set_directory(folder);
+        }
+        let Some(target) = dialog.pick_folder() else { return };
+        let plates = match self.view {
+            Some(plate) => vec![plate],
+            None => choice.results.keys().copied().collect(),
+        };
+        let (run, choice, threads) = (run.clone(), choice.clone(), self.threads);
+        self.message = None;
+        self.work(false, |cancel, events| engine::export(run, choice, plates, target, orca, threads, cancel, events));
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let idle = self.busy.is_none();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(idle, egui::Button::new("Open project...")).clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Orca project", &["3mf"]).pick_file() {
+                    self.open(ui.ctx(), &path);
+                }
+            }
+            match (&self.run, &self.project) {
+                (Some(run), _) => {
+                    ui.strong(run.name()).on_hover_text(run.info.project.display().to_string());
+                    ui.weak(format!("tested {}", run.info.created));
+                }
+                (None, Some(p)) => {
+                    ui.strong(p.path.file_name().unwrap_or_default().to_string_lossy())
+                        .on_hover_text(p.path.display().to_string());
+                }
+                _ => {
+                    ui.weak("or drop a .3mf file on this window");
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(idle, egui::Button::new("Change...")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Find the Orca program").pick_file() {
+                        self.orca = Some(path);
+                    }
+                }
+                match &self.orca {
+                    Some(p) => ui.label(p.file_stem().unwrap_or_default().to_string_lossy())
+                        .on_hover_text(p.display().to_string()),
+                    None => ui.colored_label(BAD, "Orca not found"),
+                };
+                ui.weak("Slicer:");
+            });
+        });
+    }
+
+    fn side(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Plates, "Plates");
+            ui.selectable_value(&mut self.tab, Tab::Runs, format!("Past runs ({})", self.runs.len()));
+        });
+        ui.separator();
+        match self.tab {
+            Tab::Plates => self.plates(ui),
+            Tab::Runs => self.past_runs(ui),
+        }
+    }
+
+    fn plates(&mut self, ui: &mut egui::Ui) {
+        let Some(project) = &self.project else {
+            ui.weak("Open a project to see its plates.");
+            return;
+        };
+        let idle = self.busy.is_none();
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                ui.weak("Include:");
+                if ui.small_button("All").clicked() {
+                    self.selected = project.plates.iter().map(|p| p.number).collect();
+                }
+                if ui.small_button("None").clicked() {
+                    self.selected.clear();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let footer = 92.0;
+        egui::ScrollArea::vertical().max_height((ui.available_height() - footer).max(80.0)).show(ui, |ui| {
+            for plate in &project.plates {
+                ui.add_enabled_ui(idle, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut on = self.selected.contains(&plate.number);
+                        if ui.checkbox(&mut on, "").changed() {
+                            if on { self.selected.insert(plate.number); } else { self.selected.remove(&plate.number); }
+                        }
+                        if let Some(texture) = self.plate_icons.get(&plate.number) {
+                            ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(52.0, 52.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(if plate.name.is_empty() {
+                                format!("Plate {}", plate.number)
+                            } else {
+                                format!("Plate {}: {}", plate.number, plate.name)
+                            });
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for name in plate.objects.iter().take(3) {
+                                ui.add(egui::Label::new(RichText::new(name).small().weak()).truncate());
+                            }
+                            if plate.objects.len() > 3 {
+                                ui.label(RichText::new(format!("+{} more", plate.objects.len() - 3)).small().weak())
+                                    .on_hover_text(plate.objects.join("\n"));
+                            }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+        ui.separator();
+        ui.add_enabled_ui(idle, |ui| {
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(egui::Slider::new(&mut self.threads, 1..=8).text("slices at once"))
+                .on_hover_text("Higher is faster but uses more processor and memory.");
+        });
+        if let Some(busy) = &self.busy {
+            if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("Stop")).clicked() {
+                busy.cancel.store(true, Ordering::Relaxed);
+            }
+        } else {
+            let ready = self.orca.is_some() && !self.selected.is_empty();
+            ui.add_enabled_ui(ready, |ui| {
+                let text = if self.run.is_some() { "Test again" } else { "Find faster settings" };
+                let button = egui::Button::new(RichText::new(text).strong());
+                if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
+                    self.start();
+                }
+            });
+        }
+    }
+
+    fn past_runs(&mut self, ui: &mut egui::Ui) {
+        if self.runs.is_empty() {
+            ui.weak("Finished runs are kept here.");
+            return;
+        }
+        let idle = self.busy.is_none();
+        let (mut open, mut delete) = (None, None);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for run in &self.runs {
+                let current = self.run.as_ref().is_some_and(|r| r.folder == run.folder);
+                let icon = self.run_icons.entry(run.folder.clone()).or_insert_with(|| {
+                    let image = image::open(run.thumbnail()).ok()?;
+                    Some(texture(ui.ctx(), &run.folder.to_string_lossy(), image))
+                });
+                let fill = if current { ui.visuals().selection.bg_fill.gamma_multiply(0.45) } else { Color32::TRANSPARENT };
+                let frame = egui::Frame::new().fill(fill).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if let Some(icon) = icon {
+                            ui.add(egui::Image::new(&*icon).fit_to_exact_size(egui::vec2(72.0, 54.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(egui::Label::new(RichText::new(run.name()).strong()).truncate().selectable(false));
+                            let small = |ui: &mut egui::Ui, t: String| {
+                                ui.add(egui::Label::new(RichText::new(t).small().weak()).truncate().selectable(false));
+                            };
+                            small(ui, run.info.created.clone());
+                            small(ui, plate_list(&run.info.plates));
+                            let time = |c: Option<&Choice>| c.and_then(|c| engine::totals(&c.results).ok()).map(|m| m.seconds);
+                            let report = &run.info.report;
+                            if let (Some(old), Some(new)) = (time(report.base()), time(report.choice(&best_choice(report)))) {
+                                small(ui, format!("{} \u{2192} {}", duration(old), duration(new)));
+                            }
+                        });
+                    });
+                });
+                let area = ui.interact(frame.response.rect, ui.id().with(&run.folder), Sense::click());
+                if idle && area.clicked() {
+                    open = Some(run.clone());
+                }
+                area.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open this run");
+                if current && idle {
+                    ui.horizontal(|ui| {
+                        if self.confirm_delete.as_ref() == Some(&run.folder) {
+                            ui.weak("Delete this run?");
+                            if ui.small_button("Delete").clicked() {
+                                delete = Some(run.clone());
+                            }
+                            if ui.small_button("Keep").clicked() {
+                                self.confirm_delete = None;
+                            }
+                        } else if ui.small_button(format!("Delete ({:.0} MB)", run.size() as f64 / 1e6)).clicked() {
+                            self.confirm_delete = Some(run.folder.clone());
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(run) = open {
+            self.confirm_delete = None;
+            self.recall(ui.ctx(), run);
+        }
+        if let Some(run) = delete {
+            self.confirm_delete = None;
+            self.clear_results();
+            if let Err(e) = run.delete() {
+                self.fail(format!("Cannot delete the run: {e}"));
+            }
+            self.runs = store::list();
+        }
+    }
+
+    fn results(&mut self, ui: &mut egui::Ui) {
+        if let Some(busy) = &self.busy {
+            ui.horizontal(|ui| {
+                if ui.button("Stop").clicked() {
+                    busy.cancel.store(true, Ordering::Relaxed);
+                }
+                ui.add(egui::ProgressBar::new(busy.done as f32 / busy.total.max(1) as f32)
+                    .text(format!("{} of {}   {}", busy.done, busy.total, busy.text)));
+            });
+            ui.add_space(6.0);
+        }
+        if let Some((color, text)) = &self.message {
+            ui.colored_label(*color, text);
+            ui.add_space(6.0);
+        }
+        let Some(run) = self.run.clone() else {
+            if self.busy.is_none() && self.message.is_none() {
+                ui.centered_and_justified(|ui| {
+                    ui.weak(if self.project.is_some() {
+                        "Tick the plates to include, then press \"Find faster settings\".\nYour original project is never changed."
+                    } else {
+                        "Open a project saved from Snapmaker Orca or OrcaSlicer, or pick a past run."
+                    });
+                });
+            }
+            return;
+        };
+        let report = &run.info.report;
+        let Some(base) = report.base() else { return };
+        for (plate, reason) in &report.skipped {
+            ui.colored_label(BAD, format!("Plate {plate} was skipped: {reason}"));
+        }
+        for note in engine::misuse_notes(&base.results) {
+            ui.colored_label(WARN, note);
+        }
+        if base.results.values().flatten().any(|m| m.air.is_none() || m.hold.is_empty()) {
+            ui.colored_label(WARN, "This run is from before the app checked for parts printed over air or standing loosely, \
+                so do not print its options. To check them, choose \"Test again\" under Plates.");
+        }
+        if report.tower_fix {
+            ui.colored_label(WARN, "\"No sparse layers\" is on in this project. It can make the nozzle hit the print, \
+                so every suggestion turns it off.");
+        }
+        if !report.no_rotation.is_empty() {
+            ui.colored_label(WARN, format!("Rotation was not tested for {}: its parts could not be read or sliced.", plate_list(&report.no_rotation)));
+        }
+        if !base.results.contains_key(&self.preview_plate) {
+            self.preview_plate = base.results.keys().next().copied().unwrap_or(0);
+        }
+        if base.results.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label("Totals for:");
+                ui.selectable_value(&mut self.view, None, "All plates");
+                for plate in base.results.keys() {
+                    if ui.selectable_value(&mut self.view, Some(*plate), format!("Plate {plate}")).clicked() {
+                        self.preview_plate = *plate;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            self.cards(ui, &run);
+            ui.add_space(8.0);
+            let choice = report.choice(&self.choice).unwrap_or(base);
+            self.compare(ui, &run, base, choice);
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new("Everything tested (click a row to preview it)").default_open(true).show(ui, |ui| {
+                self.table(ui, report);
+            });
+            ui.add_space(6.0);
+            let noise = if report.noise >= 0.005 {
+                format!("Slicing the same settings again varied by up to {:.0}%, so smaller gains were ignored. ", report.noise * 100.0)
+            } else {
+                String::new()
+            };
+            ui.add(egui::Label::new(RichText::new(format!(
+                "Times are the slicer's estimates. {noise}Support filament includes what is purged in the prime tower. \
+                 Always check overhangs and bed contact in Orca's preview before printing.",
+            )).small().weak()).wrap());
+        });
+    }
+
+    fn pick(&self, choice: &Choice) -> Option<Outcome> {
+        match self.view {
+            None => (!choice.results.is_empty()).then(|| engine::totals(&choice.results)),
+            Some(plate) => choice.results.get(&plate).cloned(),
+        }
+    }
+
+    /// The suggestions, side by side.
+    fn cards(&mut self, ui: &mut egui::Ui, run: &Run) {
+        let report = &run.info.report;
+        let list: Vec<&Choice> = report.base().into_iter().chain(report.choices.iter().filter(|c| c.suggested)).collect();
+        if list.len() < 2 {
+            return;
+        }
+        let Some(Ok(base)) = self.pick(list[0]) else { return };
+        ui.columns(list.len(), |columns| {
+            for (ui, choice) in columns.iter_mut().zip(list) {
+                let chosen = self.choice == choice.id;
+                let mut frame = egui::Frame::group(ui.style()).inner_margin(8.0);
+                if chosen {
+                    frame = frame.stroke(egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color));
+                }
+                let response = frame.show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.set_min_height(198.0);
+                    let width = ui.available_width();
+                    self.picture(ui, run, choice, "card", Camera::default(), Show::default(), egui::vec2(width, 96.0), Sense::hover());
+                    let name = if choice.id == BASE { "Current" } else { &choice.name };
+                    let label = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).selectable(false));
+                    label(ui, RichText::new(name).strong());
+                    let Some(Ok(m)) = self.pick(choice) else { return };
+                    label(ui, RichText::new(duration(m.seconds)).size(22.0));
+                    if choice.id != BASE {
+                        let color = if m.seconds < base.seconds { GOOD } else { WARN };
+                        label(ui, RichText::new(change(m.seconds, base.seconds)).color(color));
+                    }
+                    label(ui, RichText::new(format!("{:.1} g supports, {} swaps", m.support_g, m.swaps)).small());
+                    if m.droops() {
+                        label(ui, RichText::new(format!("{} over air", area(m.over_air()))).small().color(WARN));
+                    }
+                    if m.loose().is_some() {
+                        label(ui, RichText::new("may come loose").small().color(WARN));
+                    }
+                    if !m.warnings.is_empty() {
+                        label(ui, RichText::new(warnings(&m)).small().color(BAD));
+                    }
+                }).response;
+                let area = ui.interact(response.rect, ui.id().with(("card", &choice.id)), Sense::click());
+                if area.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.choice = choice.id.clone();
+                }
+            }
+        });
+    }
+
+    /// Draw a choice's preview for the current plate.
+    #[allow(clippy::too_many_arguments)]
+    fn picture(
+        &mut self, ui: &mut egui::Ui, run: &Run, choice: &Choice, slot: &str,
+        camera: Camera, show: Show, size: egui::Vec2, sense: Sense,
+    ) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+        let scale = ui.ctx().pixels_per_point();
+        let pixels = [(size.x * scale) as usize, (size.y * scale) as usize].map(|v| v.clamp(16, 1600));
+        let picture = choice.previews.get(&self.preview_plate).filter(|_| ui.is_rect_visible(rect)).and_then(|key| {
+            let file = store::preview_path(&run.folder, key);
+            self.pictures.get(ui.ctx(), format!("{slot}-{}", if slot == "card" { &choice.id } else { "" }), file, camera, show, pixels)
+        });
+        match picture {
+            Some(texture) => {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            }
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "no preview",
+                    egui::FontId::proportional(12.0), ui.visuals().weak_text_color());
+            }
+        }
+        response
+    }
+
+    /// Large previews of the current settings and the chosen option, turned together.
+    fn compare(&mut self, ui: &mut egui::Ui, run: &Run, base: &Choice, choice: &Choice) {
+        ui.horizontal_wrapped(|ui| {
+            if base.results.len() > 1 {
+                ui.weak("Preview:");
+                for plate in base.results.keys() {
+                    ui.selectable_value(&mut self.preview_plate, *plate, format!("Plate {plate}"));
+                }
+                ui.separator();
+            }
+            for (name, yaw, pitch) in [
+                ("Front", 0.0, 0.0), ("Back", 180.0, 0.0), ("Left", -90.0, 0.0), ("Right", 90.0, 0.0),
+                ("Top", 0.0, 89.0), ("Underside", 0.0, -89.0),
+            ] {
+                if ui.small_button(name).clicked() {
+                    self.camera = Camera { yaw, pitch, ..self.camera };
+                }
+            }
+            if ui.small_button("Reset").clicked() {
+                self.camera = Camera::default();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let colored = |text: &str, c: [u8; 3]| RichText::new(text).color(rgb(c));
+            ui.checkbox(&mut self.show.interface, colored("Support interface", preview::INTERFACE_COLOR))
+                .on_hover_text("Where supports touch the part. Expect marks here.");
+            ui.checkbox(&mut self.show.supports, colored("Supports", preview::SUPPORT_COLOR));
+            ui.checkbox(&mut self.show.air, colored("Over air", preview::AIR_COLOR))
+                .on_hover_text("Printed with nothing underneath, so it may droop. Short bridges are left out.");
+            ui.checkbox(&mut self.show.tower, colored("Prime tower", preview::TOWER_COLOR));
+            ui.checkbox(&mut self.show.xray, "See interface through the part");
+            ui.spacing_mut().slider_width = 110.0;
+            let mut percent = self.show.cut * 100.0;
+            ui.add(egui::Slider::new(&mut percent, 2.0..=100.0).suffix("%").fixed_decimals(0).text("height shown"));
+            self.show.cut = percent / 100.0;
+        });
+        let same = choice.id == base.id;
+        let count = if same { 1.0 } else { 2.0 };
+        let gap = ui.spacing().item_spacing.x;
+        let size = egui::vec2((ui.available_width() - gap * (count - 1.0)) / count, 330.0);
+        ui.horizontal(|ui| {
+            for (slot, c) in [("left", base), ("right", choice)].into_iter().take(count as usize) {
+                let area = self.picture(ui, run, c, slot, self.camera, self.show, size, Sense::drag());
+                let painter = ui.painter_at(area.rect);
+                painter.rect_stroke(area.rect, 4.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
+                let turned = if c.rotate.contains(&self.preview_plate) { ", rotated" } else { "" };
+                let title = format!("{}{turned}", if c.id == BASE { "Current" } else { &c.name });
+                let facts = match c.results.get(&self.preview_plate) {
+                    Some(Ok(m)) => format!("Plate {}: {}, {:.1} g supports", self.preview_plate, duration(m.seconds), m.support_g),
+                    _ => String::new(),
+                };
+                painter.text(area.rect.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP, title,
+                    egui::FontId::proportional(14.0), ui.visuals().strong_text_color());
+                painter.text(area.rect.right_top() + egui::vec2(-8.0, 8.0), egui::Align2::RIGHT_TOP, facts,
+                    egui::FontId::proportional(12.0), ui.visuals().text_color());
+                if area.dragged() {
+                    let d = area.drag_delta();
+                    self.camera.yaw = (self.camera.yaw - d.x * 0.5).rem_euclid(360.0);
+                    self.camera.pitch = (self.camera.pitch + d.y * 0.5).clamp(-89.0, 89.0);
+                }
+                if area.hovered() {
+                    let zoom = ui.input(|i| i.zoom_delta());
+                    if zoom != 1.0 {
+                        self.camera.zoom = (self.camera.zoom * zoom).clamp(0.5, 12.0);
+                    }
+                }
+                area.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text_at_pointer("Drag to turn, Ctrl + wheel to zoom");
+            }
+        });
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(if same { "Current settings" } else { &choice.name });
+            if !choice.rotate.is_empty() {
+                ui.label(format!("Rotates {}.", plate_list(&choice.rotate)));
+            }
+            if !choice.own_filament.is_empty() {
+                ui.label(format!("No support filament on {}, to save swaps.", plate_list(&choice.own_filament)))
+                    .on_hover_text("Supports there use the part's own filament with a 0.2 mm gap. They are harder to remove \
+                        and leave rougher undersides.");
+            }
+            for tweak in &choice.tweaks {
+                let color = match tweak.risk {
+                    Risk::Low => GOOD,
+                    Risk::Medium => WARN,
+                    Risk::High => BAD,
+                };
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.colored_label(color, "\u{25CF}");
+                ui.label(&tweak.name);
+                ui.label(RichText::new(format!("{}  ", tweak.note)).small().weak());
+            }
+            let plates = choice.fuller_support();
+            if !plates.is_empty() {
+                ui.label(format!("Adds support on {}.", plate_list(&plates)))
+                    .on_hover_text("Changed for the parts on these plates only, so nothing prints over air or stands loosely.");
+            }
+        });
+        for (plate, worse, text) in engine::air_notes(choice, base) {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(if worse { BAD } else { WARN }, text);
+                if ui.small_button("Show").clicked() {
+                    self.preview_plate = plate;
+                    self.show.air = true;
+                    self.camera = Camera { yaw: 0.0, pitch: -89.0, zoom: 1.0 };
+                }
+            });
+        }
+        for (worse, text) in engine::hold_notes(choice, base) {
+            ui.colored_label(if worse { BAD } else { WARN }, text);
+        }
+        let ready = self.busy.is_none() && run.project_copy().is_file();
+        let sliced = self.pick(choice).is_some_and(|o| o.is_ok());
+        ui.horizontal(|ui| {
+            if same {
+                if ui.add_enabled(ready, egui::Button::new("Open original in Orca")).clicked() {
+                    self.open_in_orca(&run.info.project);
+                }
+            } else {
+                if ui.add_enabled(ready && sliced, egui::Button::new("Save as new project..."))
+                    .on_hover_text("Includes the rotation shown above.").clicked()
+                {
+                    self.save_project(run, choice);
+                }
+                if let Some(path) = self.saved.get(&choice.id).cloned() {
+                    if ui.button("Open in Orca").on_hover_text(path.display().to_string()).clicked() {
+                        self.open_in_orca(&path);
+                    }
+                }
+            }
+            let which = match self.view {
+                Some(plate) if base.results.len() > 1 => format!("Slice plate {plate} to G-code..."),
+                _ if base.results.len() > 1 => "Slice all plates to G-code...".to_string(),
+                _ => "Slice to G-code...".to_string(),
+            };
+            if ui.add_enabled(ready && sliced, egui::Button::new(which))
+                .on_hover_text("Slices this option again and saves printable G-code. Nothing is sent to the printer.").clicked()
+            {
+                self.save_gcode(run, choice);
+            }
+        });
+    }
+
+    fn open_in_orca(&mut self, file: &Path) {
+        if let Some(orca) = &self.orca {
+            if let Err(e) = Command::new(orca).arg(file).spawn() {
+                self.fail(format!("Cannot start Orca: {e}"));
+            }
+        }
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, report: &Report) {
+        let Some(base) = report.base() else { return };
+        let old = self.pick(base).and_then(Result::ok);
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            egui::Grid::new("results").striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+                for title in ["", "Time", "Change", "Supports", "Support filament", "Tower", "Total", "Swaps", "Over air", "Hold", ""] {
+                    ui.weak(title);
+                }
+                ui.end_row();
+                for choice in &report.choices {
+                    // Totals only make sense once every plate has been measured.
+                    if self.view.is_none() && choice.results.len() < base.results.len() {
+                        continue;
+                    }
+                    let Some(outcome) = self.pick(choice) else { continue };
+                    if ui.selectable_label(self.choice == choice.id, &choice.name).clicked() {
+                        self.choice = choice.id.clone();
+                    }
+                    match outcome {
+                        Err(e) => {
+                            ui.colored_label(BAD, "failed").on_hover_text(e);
+                        }
+                        Ok(m) => {
+                            ui.label(duration(m.seconds));
+                            let text = change(m.seconds, old.as_ref().map_or(m.seconds, |b| b.seconds));
+                            match text.as_bytes()[0] {
+                                b'-' => ui.colored_label(GOOD, text),
+                                b'+' => ui.colored_label(BAD, text),
+                                _ => ui.weak("-"),
+                            };
+                            for grams in [m.support_g, m.special_g, m.tower_g, m.total_g] {
+                                ui.label(format!("{grams:.1} g"));
+                            }
+                            ui.label(m.swaps.to_string());
+                            match &m.air {
+                                None => ui.weak("not checked"),
+                                Some(_) if m.droops() => ui.colored_label(WARN, area(m.over_air())),
+                                Some(_) => ui.weak("-"),
+                            };
+                            match (m.hold.first(), m.loose()) {
+                                (None, _) => ui.weak("not checked"),
+                                (Some(h), None) => ui.label(format!("{:.1}", h.score)),
+                                (_, Some(h)) => ui.colored_label(WARN, format!("{:.1}", h.score)),
+                            }
+                            .on_hover_text("How firmly the least well held part stands. Below 1 it may come loose.");
+                            ui.colored_label(BAD, warnings(&m));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Some(orca) = &self.orca {
+            storage.set_string("orca", orca.to_string_lossy().into_owned());
+        }
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(busy) = &self.busy {
+            busy.cancel.store(true, Ordering::Relaxed);
+            // Wait briefly so running slices are stopped and temporary files removed.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(busy.events.recv_timeout(Duration::from_millis(200)), Ok(Event::Finished(_))) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
+        self.poll();
+        if self.busy.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
+            self.open(ctx, &path);
+        }
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.add_space(6.0);
+            self.header(ui);
+            ui.add_space(6.0);
+        });
+        if self.project.is_some() || self.run.is_some() || !self.runs.is_empty() {
+            egui::SidePanel::left("side").exact_width(240.0).resizable(false).show(ctx, |ui| {
+                ui.add_space(8.0);
+                self.side(ui);
+            });
+        }
+        egui::CentralPanel::default().show(ctx, |ui| self.results(ui));
+    }
+}
+
+/// The suggestion to show first: the middle one if there are several, unless it may droop
+/// or come loose where the current settings do not.
+fn best_choice(report: &Report) -> String {
+    let suggested: Vec<&Choice> = report.choices.iter().filter(|c| c.suggested).collect();
+    let named = |id: &str| suggested.iter().find(|c| c.id == id);
+    let bad = |c: &Choice| {
+        let worse = |b: &Choice| engine::hold_notes(c, b).iter().any(|n| n.0);
+        c.results.values().flatten().any(Metrics::droops) || report.base().is_some_and(worse)
+    };
+    let pick = named("balanced")
+        .into_iter()
+        .chain(named("careful"))
+        .chain(&suggested)
+        .find(|c| !bad(c))
+        .or(named("balanced"))
+        .or(suggested.first());
+    pick.map_or(BASE.into(), |c| c.id.clone())
+}
+
+fn warnings(m: &Metrics) -> String {
+    m.warnings.iter().map(|w| w.text()).collect::<Vec<_>>().join(", ")
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn texture(ctx: &egui::Context, name: &str, image: image::DynamicImage) -> TextureHandle {
+    let image = image.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), Default::default())
+}
+
+/// egui's built-in fonts have no Chinese, Japanese or Korean; borrow one from the system.
+fn load_system_font(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simsun.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    ];
+    let Some(data) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else { return };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("system".into(), Arc::new(egui::FontData::from_owned(data)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("system".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// Drives the real interface without a window or mouse.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::air::{Air, Spot};
+    use crate::hold::Hold;
+    use crate::engine::Tweak;
+    use crate::preview::{Builder, Layer};
+    use egui::{pos2, Event as Input, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    struct Screen {
+        ctx: egui::Context,
+        app: App,
+        texts: Vec<(String, Rect)>,
+        _store: tempfile::TempDir,
+    }
+
+    impl Screen {
+        fn frame(&mut self, events: Vec<Input>) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let output = self.ctx.run(input, |ctx| app.draw(ctx));
+            self.texts = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+        }
+
+        fn find(&self, text: &str) -> Option<Pos2> {
+            self.texts.iter().find(|t| t.0 == text).map(|t| t.1.center())
+        }
+
+        fn click_at(&mut self, pos: Pos2) {
+            let button = |pressed| Input::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            self.frame(vec![Input::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(vec![]);
+        }
+
+        fn click(&mut self, text: &str) {
+            let pos = self.find(text).unwrap_or_else(|| panic!("{text:?} is not on screen: {:?}", self.texts));
+            self.click_at(pos);
+        }
+    }
+
+    /// One stored run of two plates, with a "Balanced" suggestion that turns plate 1.
+    fn screen() -> Screen {
+        let store = tempfile::tempdir().unwrap();
+        let folder = store.path().join("run");
+        std::fs::create_dir(&folder).unwrap();
+        for key in ["base-1", "base-2", "best-1", "best-2"] {
+            let mut b = Builder::default();
+            b.line(Layer::Model, [0.0, 0.0], [20.0, 5.0], 1.0);
+            b.line(Layer::Interface, [0.0, 0.0], [20.0, 5.0], 0.8);
+            b.finish().save(&store::preview_path(&folder, key)).unwrap();
+        }
+        let choice = |id: &str, name: &str, hours: f64| Choice {
+            id: id.into(), name: name.into(), suggested: id != BASE, tweaks: vec![], changes: vec![], rotate: vec![], support: Default::default(), own_filament: vec![], sturdy: false,
+            results: [1, 2].map(|p| (p, Ok(Metrics { seconds: hours * 3600.0, ..Default::default() }))).into(),
+            previews: [1, 2].map(|p| (p, format!("{id}-{p}"))).into(),
+        };
+        let mut best = choice("best", "Balanced", 1.0);
+        best.rotate = vec![1];
+        best.tweaks = vec![Tweak { name: "Prime volume 30".into(), note: "note".into(), risk: Risk::Medium }];
+        let report = Report { choices: vec![choice(BASE, "Current settings", 2.0), best], ..Default::default() };
+        let info = store::Info {
+            project: store.path().join("helmet.3mf"), created: "today".into(), plates: vec![1, 2], report,
+        };
+        let run = Run { folder, info };
+        std::fs::write(run.project_copy(), b"").unwrap();
+        run.save().unwrap();
+        let mut s = Screen { ctx: Default::default(), app: App::with(vec![run], None), texts: vec![], _store: store };
+        s.frame(vec![]);
+        s.frame(vec![]);
+        s
+    }
+
+    #[test]
+    fn past_run_opens_with_its_pictures() {
+        let mut s = screen();
+        assert!(s.app.run.is_none());
+        s.click("helmet");
+        assert!(s.app.run.is_some());
+        assert_eq!(s.app.choice, "best");
+        assert!(s.find("Balanced, rotated").is_some() && s.find("no preview").is_none());
+        assert!(s.app.pictures.drawn.contains_key("left-") && s.app.pictures.drawn.contains_key("right-"));
+    }
+
+    #[test]
+    fn cards_and_plates_change_the_preview() {
+        let mut s = screen();
+        s.click("helmet");
+        s.click("Current"); // the card, which is drawn before the large preview
+        assert_eq!(s.app.choice, BASE);
+        s.click("Balanced");
+        assert_eq!(s.app.choice, "best");
+        assert_eq!(s.app.view, None);
+        s.click("Plate 2");
+        assert_eq!((s.app.view, s.app.preview_plate), (Some(2), 2));
+        assert!(s.find("Balanced, rotated").is_none(), "plate 2 is not turned");
+        s.click("All plates");
+        assert_eq!(s.app.view, None);
+    }
+
+    #[test]
+    fn unsupported_areas_are_pointed_out() {
+        let mut s = screen();
+        s.click("helmet");
+        let old = |s: &Screen| s.texts.iter().any(|t| t.0.starts_with("This run is from before"));
+        assert!(old(&s), "runs without the check say so");
+        s.app.view = Some(1);
+        for choice in &mut s.app.run.as_mut().unwrap().info.report.choices {
+            let droops = choice.id != BASE;
+            for (plate, m) in &mut choice.results {
+                let spot = Spot { z: 8.5, area: 35.0, reach: 3.0, ..Default::default() };
+                let air = if droops && *plate == 2 { Air { area: 35.0, reach: 3.0, spots: vec![spot] } } else { Air::default() };
+                let m = m.as_mut().unwrap();
+                m.air = Some(air);
+                let score = if droops && *plate == 1 { 0.25 } else { 1.4 };
+                m.hold = vec![Hold { part: "helmet.stl id:3 copy 0".into(), score, foot: 39.0, height: 54.8 }];
+            }
+            if droops {
+                let set = |key: &str| vec![(key.to_string(), "0".to_string())];
+                choice.support = [(1, set("support_critical_regions_only")), (2, set("support_filament"))].into();
+                choice.own_filament = vec![2];
+            }
+        }
+        s.frame(vec![]);
+        s.frame(vec![]);
+        assert!(!old(&s) && s.find("Adds support on plate 1.").is_some(), "{:?}", s.texts);
+        assert!(s.find("No support filament on plate 2, to save swaps.").is_some() && s.find("may come loose").is_some());
+        assert!(s.find("Plate 1: helmet.stl is 55 mm tall with only 39 mm\u{b2} of its own on the bed, so it may come loose.").is_some());
+        assert!(s.find("Plate 2: about 35 mm\u{b2} prints over air and may droop, worst at 8.5 mm height.").is_some(), "{:?}", s.texts);
+        assert_eq!(s.app.preview_plate, 1);
+        s.click("Show");
+        assert_eq!((s.app.preview_plate, s.app.camera.pitch), (2, -89.0));
+
+        // An option that droops is not the one to show first when another does not.
+        let mut report = s.app.run.as_ref().unwrap().info.report.clone();
+        report.choices[1].id = "balanced".into();
+        assert_eq!(best_choice(&report), "balanced");
+        let mut careful = report.choices[1].clone();
+        careful.id = "careful".into();
+        careful.results = report.choices[0].results.clone();
+        report.choices.push(careful);
+        assert_eq!(best_choice(&report), "careful");
+    }
+
+    #[test]
+    fn dragging_turns_both_pictures() {
+        let mut s = screen();
+        s.click("helmet");
+        s.click("Underside");
+        assert_eq!(s.app.camera.pitch, -89.0);
+        let from = s.find("Balanced, rotated").unwrap() + egui::vec2(0.0, 120.0);
+        let press = |pos, pressed| Input::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        s.frame(vec![Input::PointerMoved(from)]);
+        s.frame(vec![press(from, true)]);
+        s.frame(vec![Input::PointerMoved(from + egui::vec2(40.0, 60.0))]);
+        s.frame(vec![press(from + egui::vec2(40.0, 60.0), false)]);
+        assert_eq!(s.app.camera.pitch, -59.0);
+        assert_eq!(s.app.pictures.drawn["left-"].0 .1, s.app.pictures.drawn["right-"].0 .1);
+    }
+
+    #[test]
+    fn deleting_a_run_asks_first() {
+        let mut s = screen();
+        s.click("helmet");
+        let folder = s.app.run.as_ref().unwrap().folder.clone();
+        let delete = s.texts.iter().find(|t| t.0.starts_with("Delete (")).unwrap().1.center();
+        s.click_at(delete);
+        assert!(folder.exists());
+        s.click("Keep");
+        assert!(folder.exists() && s.find("Delete this run?").is_none());
+        s.click_at(pos2(delete.x, delete.y));
+        s.click("Delete");
+        assert!(!folder.exists() && s.app.run.is_none());
+    }
+
+    /// Not a check: draws the window with a stored run, without opening it.
+    /// `RUN=folder PICTURE=out.png CLICK="Careful;Show" cargo test draw_window -- --ignored`
+    #[test]
+    #[ignore]
+    fn draw_window() {
+        let var = |n: &str| std::env::var(n).unwrap();
+        let folder = PathBuf::from(var("RUN"));
+        let info: store::Info = serde_json::from_slice(&std::fs::read(folder.join("run.json")).unwrap()).unwrap();
+        let name = info.project.file_stem().unwrap().to_string_lossy().into_owned();
+        let app = App::with(vec![Run { folder, info }], None);
+        let mut s = Screen { ctx: Default::default(), app, texts: vec![], _store: tempfile::tempdir().unwrap() };
+        load_system_font(&s.ctx);
+        let mut textures: HashMap<egui::TextureId, egui::ColorImage> = HashMap::new();
+        let mut draw = |s: &mut Screen, events: Vec<Input>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1240.0, 1150.0))), events, ..Default::default()
+            };
+            let app = &mut s.app;
+            let output = s.ctx.run(input, |ctx| app.draw(ctx));
+            s.texts = output.shapes.iter().filter_map(|x| match &x.shape {
+                Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            for (id, delta) in &output.textures_delta.set {
+                let (size, pixels): (_, Vec<Color32>) = match &delta.image {
+                    egui::ImageData::Color(i) => (i.size, i.pixels.clone()),
+                    egui::ImageData::Font(i) => (i.size, i.srgba_pixels(None).collect()),
+                };
+                match delta.pos {
+                    None => {
+                        textures.insert(*id, egui::ColorImage { size, pixels });
+                    }
+                    Some([x, y]) => {
+                        let whole = textures.get_mut(id).unwrap();
+                        for row in 0..size[1] {
+                            let to = (y + row) * whole.size[0] + x;
+                            whole.pixels[to..to + size[0]].copy_from_slice(&pixels[row * size[0]..(row + 1) * size[0]]);
+                        }
+                    }
+                }
+            }
+            paint(s.ctx.tessellate(output.shapes, 1.0), &textures, 1240, 1150)
+        };
+        draw(&mut s, vec![]);
+        draw(&mut s, vec![]);
+        for text in std::iter::once(name.as_str()).chain(var("CLICK").split(';').filter(|t| !t.is_empty())) {
+            let pos = s.find(text).unwrap_or_else(|| panic!("{text:?} is not on screen"));
+            let button = |pressed| Input::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![Input::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![Input::PointerGone]] {
+                draw(&mut s, events);
+            }
+        }
+        draw(&mut s, vec![]).save(var("PICTURE")).unwrap();
+    }
+
+    fn paint(
+        parts: Vec<egui::ClippedPrimitive>, textures: &HashMap<egui::TextureId, egui::ColorImage>, width: u32, height: u32,
+    ) -> image::RgbaImage {
+        let mut out = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+        for part in parts {
+            let egui::epaint::Primitive::Mesh(mesh) = part.primitive else { continue };
+            let Some(texture) = textures.get(&mesh.texture_id) else { continue };
+            for t in mesh.indices.chunks_exact(3) {
+                let v = [0, 1, 2].map(|i| mesh.vertices[t[i] as usize]);
+                let cross = |a: Pos2, b: Pos2, p: Pos2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+                let whole = cross(v[0].pos, v[1].pos, v[2].pos);
+                if whole == 0.0 {
+                    continue;
+                }
+                let bounds = Rect::from_points(&v.map(|v| v.pos)).intersect(part.clip_rect);
+                for y in bounds.top().max(0.0) as u32..(bounds.bottom().max(0.0).ceil() as u32).min(height) {
+                    for x in bounds.left().max(0.0) as u32..(bounds.right().max(0.0).ceil() as u32).min(width) {
+                        let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                        let w = [cross(v[1].pos, v[2].pos, p), cross(v[2].pos, v[0].pos, p), cross(v[0].pos, v[1].pos, p)]
+                            .map(|w| w / whole);
+                        if w.iter().any(|w| *w < 0.0) || !part.clip_rect.contains(p) {
+                            continue;
+                        }
+                        let mix = |f: &dyn Fn(usize) -> f32| w[0] * f(0) + w[1] * f(1) + w[2] * f(2);
+                        let at = |uv: f32, n: usize| ((uv * n as f32) as usize).min(n - 1);
+                        let texel = texture.pixels[at(mix(&|i| v[i].uv.y), texture.size[1]) * texture.size[0]
+                            + at(mix(&|i| v[i].uv.x), texture.size[0])].to_array();
+                        let color = [0, 1, 2, 3].map(|c| mix(&|i| v[i].color.to_array()[c] as f32) * texel[c] as f32 / 255.0);
+                        let pixel = out.get_pixel_mut(x, y);
+                        for c in 0..3 {
+                            pixel[c] = (color[c] + pixel[c] as f32 * (1.0 - color[3] / 255.0)).min(255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
