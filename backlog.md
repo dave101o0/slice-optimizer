@@ -25,7 +25,7 @@ trusted, and most of the open work depends on it.
 - [ ] Replace the GitHub token in Charting's `.claude/settings.local.json`: it was printed into this conversation
 - [x] Decide whether this folder becomes a Git repository. It is one now, at https://github.com/dave101o0/slice-optimizer
 - [ ] Decide whether `samples/failed-plate1.zip` goes on the public GitHub repository. It contains Creality's model
-      (CC BY-NC). Until then it is only on this computer, and `git add -A` would include it
+      (CC BY-NC). Until then it is only on this computer, and Git ignores it
 
 ## Done
 

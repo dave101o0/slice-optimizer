@@ -139,7 +139,7 @@ Without `--rotation` it only tries the rotations and lists them with their IDs.
 | `orca-optimizer.exe` | The app. Not on GitHub: [build it](#build-it) |
 | `src/` | Its source |
 | `scripts/` | The Python checks for Orca |
-| `prints/` | G-code ready to try: plates 1, 2 and 4 of `200头` in Balanced |
+| `prints/` | G-code ready to try: plates 1, 2 and 4 of `200头` in Balanced. Not on GitHub |
 | `samples/` | The print that failed, to test the hold score with |
 | `docs/design.md` | How it works, and why |
 | `backlog.md` | What is done and what is next |

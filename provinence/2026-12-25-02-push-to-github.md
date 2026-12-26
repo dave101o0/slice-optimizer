@@ -98,3 +98,12 @@ This answered the question whether to commit and push 0.5.0 and 0.6.0.
   the app the user runs.
 - Committed and pushed versions 0.5.0 and 0.6.0 without `samples/failed-plate1.zip`, which is still undecided.
 - Checked before the commit: no keys and no private email address in the changes.
+
+## 5. No G-code on GitHub (2026-12-26)
+
+> delete the gcode too from the repo, and push
+
+- No `.gcode` file was ever committed or on GitHub. `src/gcode.rs` is the app's code that reads G-code, so it stays.
+- `.gitignore` now has `*.gcode`, for any folder, and `samples/failed-plate1.zip`, which has G-code inside.
+- The three files in `prints/` stay on this computer. They were never in the repository, and the backlog has the user
+  printing them. The user was asked whether to delete them.

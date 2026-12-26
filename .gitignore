@@ -1,6 +1,9 @@
 /target
 *.exe
+*.gcode
 /prints
+# Holds the G-code of the failed print, and a model that is not ours
+/samples/failed-plate1.zip
 
 # Local settings with a private key. Never commit
 settings.local.json

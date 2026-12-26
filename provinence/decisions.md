@@ -34,3 +34,4 @@ The rows for 2026-12-25 were written at the end of that day, from the conversati
 | D26 | 2026-12-25 | Make options for one plate at a time, and test every setting in the picked rotation | Rotations are picked per plate, and what helps depends on how the part stands. The cost: no single project with the best of all plates | Agent | Active |
 | D27 | 2026-12-25 | Pin the preview together with the options, warnings and buttons, and leave the pictures off the option cards | The user wants to see the preview from anywhere in the list. Options above the list would be out of sight | Agent | Active |
 | D28 | 2026-12-26 | Keep every `.exe` off GitHub, and ignore them all in Git | User request. They can be built from the source | User | Active |
+| D29 | 2026-12-26 | Keep every `.gcode` file off GitHub, and ignore them all in Git, with the zip that holds the failed print | User request for the G-code. The agent added the zip because it has G-code inside | User | Active |
