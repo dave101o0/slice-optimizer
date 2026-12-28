@@ -15,7 +15,7 @@ use crate::air::{Air, MIN_AREA};
 use crate::gcode::{self, Metrics, Warning};
 use crate::hold::{as_firm_as, firm_enough, shakiness, Hold, SHAKY, STURDY};
 use crate::orient::{self, Axes, Rotation, Source, Turning, AXIS_TURNS, PER_SOURCE, STEPS};
-use crate::preset::{least_bottom_gap, touches_below, Gap, Preset, BOTTOM_GAP, BOTTOM_LAYERS, THICKEST, TOP_GAP};
+use crate::preset::{least_bottom_gap, thickest_layer, too_thick_for_a_gap, touches_below, Gap, Preset, BOTTOM_GAP, BOTTOM_LAYERS, LEAST_BOTTOM_GAP, THICKEST, TOP_GAP};
 use crate::project::{Changes, Part, PlateChanges, Project};
 use crate::store::{self, Info, Run};
 
@@ -347,9 +347,9 @@ pub fn ironing_notes(choice: &Choice) -> Vec<String> {
         .collect()
 }
 
-/// Parts that supports may fuse to where they stand on them, with the settings this choice is sliced
-/// with. `project` has to be the one that was tested.
-pub fn bottom_notes(choice: &Choice, project: &Project, plates: &[u32]) -> Vec<String> {
+/// Parts that supports may fuse to where they stand on them, when `project` is sliced with these
+/// changes, some of them only for the parts on one plate.
+pub fn bottom_notes(changes: &Changes, by_plate: &PlateChanges, project: &Project, plates: &[u32]) -> Vec<String> {
     project
         .plates
         .iter()
@@ -357,14 +357,14 @@ pub fn bottom_notes(choice: &Choice, project: &Project, plates: &[u32]) -> Vec<S
         .filter_map(|p| {
             let touched: BTreeSet<&str> = p
                 .parts()
-                .filter(|(object, _)| touches_below(|key| sliced_with(choice, project, p.number, object, key)))
+                .filter(|(object, _)| touches_below(|key| sliced_with(changes, by_plate.get(&p.number), project, object, key)))
                 .map(|(_, name)| if name.is_empty() { "a part" } else { name })
                 .collect();
             (!touched.is_empty()).then(|| {
                 let names = touched.into_iter().collect::<Vec<_>>().join(", ");
                 format!(
                     "Plate {}: supports that stand on {names} have no interface and too small a gap below them, so they may fuse. \
-                     Pick another option, or set 2 bottom interface layers in Orca.",
+                     Pick another option, or set a bottom Z distance of {LEAST_BOTTOM_GAP} mm in Orca, or a full layer if that is more.",
                     p.number,
                 )
             })
@@ -373,10 +373,12 @@ pub fn bottom_notes(choice: &Choice, project: &Project, plates: &[u32]) -> Vec<S
 }
 
 /// The value a part is sliced with: what is written on the part comes before the whole project.
-fn sliced_with<'a>(choice: &'a Choice, project: &'a Project, plate: u32, object: &str, key: &str) -> Option<&'a str> {
+fn sliced_with<'a>(
+    changes: &'a Changes, on_plate: Option<&'a Changes>, project: &'a Project, object: &str, key: &str,
+) -> Option<&'a str> {
     let last = |changes: &'a Changes| changes.iter().rev().find(|c| c.0 == key).map(|c| c.1.as_str());
-    let on_part = choice.support.get(&plate).and_then(last).or_else(|| project.own_setting(object, key));
-    on_part.or_else(|| last(&choice.changes)).or_else(|| project.setting(key))
+    let on_part = on_plate.and_then(last).or_else(|| project.own_setting(object, key));
+    on_part.or_else(|| last(changes)).or_else(|| project.setting(key))
 }
 
 /// Whether clearly more prints over air than before. Tree supports vary a little by themselves.
@@ -487,7 +489,7 @@ fn levers(project: &Project, base: &Metrics) -> Vec<Lever> {
         }
         // The gap for the whole project misses a part that has its own.
         if n(BOTTOM_LAYERS).is_some_and(|v| v != 0.0) && project.parts_with_own(BOTTOM_GAP).is_empty() {
-            let gap = n(BOTTOM_GAP).unwrap_or(0.0).max(least_bottom_gap(n("layer_height").unwrap_or(0.0))).to_string();
+            let gap = n(BOTTOM_GAP).unwrap_or(0.0).max(least_bottom_gap(thickest_layer(project))).to_string();
             add(
                 Risk::Medium, "bottom", "No bottom interface".into(), "a gap instead; marks where supports stand on the model",
                 &[(BOTTOM_LAYERS, "0"), (BOTTOM_GAP, &gap)],
@@ -497,8 +499,8 @@ fn levers(project: &Project, base: &Metrics) -> Vec<Lever> {
             add(Risk::High, "plate", "Supports from bed only".into(), "areas above the model get no support", &[("support_on_build_plate_only", "1")]);
         }
         // 0 means "whatever filament is already printing", so supports cause no swaps.
-        let own_gap = [TOP_GAP, BOTTOM_GAP].iter().any(|k| !project.parts_with_own(k).is_empty());
-        if base.special_g > 0.0 && n("support_interface_filament").is_some_and(|v| v != 0.0) && !own_gap {
+        let no_gap = too_thick_for_a_gap(project) || [TOP_GAP, BOTTOM_GAP].iter().any(|k| !project.parts_with_own(k).is_empty());
+        if base.special_g > 0.0 && n("support_interface_filament").is_some_and(|v| v != 0.0) && !no_gap {
             add(
                 Risk::High, "interface", "No support filament (0.2 mm gap)".into(),
                 "harder removal, rougher undersides",
@@ -715,6 +717,11 @@ impl Rules<'_> {
 fn own_filament() -> Changes {
     let filament = ["support_filament", "support_interface_filament"].map(|k| (k.into(), "0".into()));
     filament.into_iter().chain(Gap::Break.changes()).collect()
+}
+
+/// Whether options may print supports in the part's own filament, which needs a gap all around.
+fn may_drop_support_filament(project: &Project, preset: &Preset) -> bool {
+    preset.allows(&own_filament()) && !too_thick_for_a_gap(&project.with(&preset.pinned()))
 }
 
 /// Turned off one after the other for more support.
@@ -1418,7 +1425,7 @@ fn make_options(runner: &mut Runner, report: &Report, plate: u32, rotation: &str
     for (((title, levers), variant), measured) in plans.into_iter().zip(variants).zip(combined) {
         drafts.push(Draft {
             id: title.to_lowercase(), name: title.into(), tweaks: levers.into_iter().map(|l| l.tweak).collect(),
-            changes: variant.changes, strict: title == "Careful", own_filament: title != "Careful" && preset.allows(&own_filament()),
+            changes: variant.changes, strict: title == "Careful", own_filament: title != "Careful" && may_drop_support_filament(project, &preset),
             sturdy: title != "Aggressive", measured,
         });
     }
@@ -1539,7 +1546,7 @@ fn run_export(
     project.slicing_copy(&file, &choice.changes, &choice.support, &run.info.report.placements(choice))?;
     let total = plates.len();
     let _ = events.send(Event::Progress { done: 0, total, text: format!("Slicing {}", choice.name) });
-    let (mut saved, mut problems, mut over_air, mut loose, mut done) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
+    let (mut saved, mut saved_plates, mut problems, mut over_air, mut loose, mut done) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
     let label = choice.name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "-");
     parallel(
         plates.to_vec(), threads, cancel,
@@ -1567,6 +1574,7 @@ fn run_export(
             match result {
                 Ok((name, droops, l)) => {
                     saved.push(name);
+                    saved_plates.push(plate);
                     loose.extend(l);
                     over_air.extend(droops);
                 }
@@ -1574,12 +1582,6 @@ fn run_export(
             }
         },
     )?;
-    if !problems.is_empty() {
-        if !saved.is_empty() {
-            problems.push(format!("Saved: {}", saved.join(", ")));
-        }
-        return Err(problems.join("\n"));
-    }
     let mut note = if over_air.is_empty() { String::new() } else {
         format!(" Some of it prints over air and may droop: {}.", over_air.join(", "))
     };
@@ -1589,10 +1591,22 @@ fn run_export(
     if project.has_scripts() {
         note += " The project's post-processing scripts were not run.";
     }
-    for text in run.info.report.preset_notes.iter().filter(|_| choice.id != BASE).cloned().chain(bottom_notes(choice, &project, plates)) {
+    for text in run.info.report.preset_notes.iter().filter(|_| choice.id != BASE).cloned().chain(bottom_notes(&choice.changes, &choice.support, &project, &saved_plates)) {
         note += &format!(" {text}");
     }
-    Ok(format!("Saved {} in {}.{note} Check it in Orca's preview before printing.", saved.join(", "), target.display()))
+    export_message(&saved, problems, &note, target)
+}
+
+/// What to say after an export. The files that were saved keep their warnings if another plate failed.
+fn export_message(saved: &[String], mut problems: Vec<String>, note: &str, target: &Path) -> Result<String, String> {
+    let done = format!("Saved {} in {}.{note} Check it in Orca's preview before printing.", saved.join(", "), target.display());
+    if problems.is_empty() {
+        return Ok(done);
+    }
+    if !saved.is_empty() {
+        problems.push(done);
+    }
+    Err(problems.join("\n"))
 }
 
 fn in_background(events: Sender<Event>, work: impl FnOnce(&Sender<Event>) -> Result<String, String> + Send + 'static) {
@@ -2289,7 +2303,7 @@ mod tests {
             assert!(changes.contains(&(BOTTOM_LAYERS.into(), "0".into())));
             changes.iter().find(|c| c.0 == BOTTOM_GAP).map(|c| c.1.parse::<f64>().unwrap())
         };
-        let (none, least) = (Preset::default(), crate::preset::LEAST_BOTTOM_GAP);
+        let (none, least) = (Preset::default(), LEAST_BOTTOM_GAP);
         for (now, after) in [(0.0, least), (least - 0.01, least), (least, least), (least + 0.01, least + 0.01)] {
             assert_eq!(gap(&below(r#""2""#, &format!(r#""{now}""#)), none), Some(after), "{now}");
         }
@@ -2324,11 +2338,20 @@ mod tests {
 
     #[test]
     fn the_gap_is_a_full_layer_when_layers_are_thicker_than_tested() {
-        use crate::preset::{LEAST_BOTTOM_GAP, TESTED_LAYER};
+        use crate::preset::TESTED_LAYER;
         for (layer, gap) in [(TESTED_LAYER, LEAST_BOTTOM_GAP), (0.42, 0.42)] {
             let settings = below(r#""2""#, r#""0""#).replace('{', &format!(r#"{{"layer_height": "{layer}", "#));
             let changes = no_bottom(&crate::project::sample::project(&settings), Preset::default()).unwrap();
             assert!(changes.contains(&(BOTTOM_GAP.into(), gap.to_string())), "{layer}: {changes:?}");
+        }
+        let changes = no_bottom(&with_fin(&below(r#""2""#, r#""0""#), &[("layer_height", "0.42")]), Preset::default()).unwrap();
+        assert!(changes.contains(&(BOTTOM_GAP.into(), "0.42".into())), "only one part has thick layers");
+        // Without support filament the gap is always 0.2 mm, so that isn't offered there.
+        let seen = Metrics { special_g: 1.0, ..Default::default() };
+        for (layer, offered) in [(TESTED_LAYER, true), (TESTED_LAYER + 0.01, false)] {
+            let project = with_fin(SUPPORTED, &[("layer_height", &layer.to_string())]);
+            assert_eq!(levers(&project, &seen).iter().any(|l| l.group == "interface"), offered, "{layer}");
+            assert_eq!(may_drop_support_filament(&project, &Preset::default()), offered, "{layer}");
         }
     }
 
@@ -2337,7 +2360,7 @@ mod tests {
         let notes = |project: &Project, changes: &[(&str, &str)], support: Option<Changes>| {
             let changes = changes.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             let support = support.map(|c| (1, c)).into_iter().collect();
-            bottom_notes(&Choice { changes, support, ..measured("a", 100.0).choice("a", "") }, project, &[1])
+            bottom_notes(&changes, &support, project, &[1])
         };
         let warns = |project: &Project, changes: &[(&str, &str)]| !notes(project, changes, None).is_empty();
         let (safe, touching) = (below(r#""2""#, r#""0""#), below(r#""0""#, r#"["0", "0"]"#));
@@ -2353,8 +2376,36 @@ mod tests {
         assert!(!warns(&with_fin(&touching, &[(BOTTOM_GAP, "0.2")]), &[]));
         assert!(!warns(&with_fin(&touching, &[("enable_support", "0")]), &[]));
         assert!(notes(&crate::project::sample::project(&touching), &[], None)[0].contains("stand on a part have"), "no name");
-        let choice = measured("a", 100.0).choice("a", "");
-        assert!(bottom_notes(&choice, &with_fin(&touching, &[]), &[2]).is_empty(), "another plate");
+        assert!(bottom_notes(&vec![], &PlateChanges::new(), &with_fin(&touching, &[]), &[2]).is_empty(), "another plate");
+    }
+
+    #[test]
+    fn each_part_on_a_plate_is_looked_at_for_itself() {
+        let folder = tempfile::tempdir().unwrap();
+        let notes = |settings: &str, first: &str, second: &str| {
+            let file = crate::project::sample::write_parts(folder.path(), settings, &[first, second], &[]);
+            bottom_notes(&vec![], &PlateChanges::new(), &Project::load(&file).unwrap(), &[1]).join(" ")
+        };
+        let part = |name: &str, own: &str| format!(r#"<metadata key="name" value="{name}"/>{own}"#);
+        let bare = format!(r#"<metadata key="{BOTTOM_LAYERS}" value="0"/>"#);
+        let (safe, touching) = (below(r#""2""#, r#""0""#), below(r#""0""#, r#""0""#));
+        assert!(notes(&safe, &part("fin", ""), &part("wing", &bare)).contains("stand on wing have"));
+        assert!(notes(&touching, &part("fin", ""), &part("wing", "")).contains("stand on fin, wing have"));
+        // The first one's own setting must not hide the second.
+        assert!(notes(&safe, &part("fin", ""), &part("fin", &bare)).contains("stand on fin have"), "the same name");
+        assert!(notes(&safe, &part("fin", ""), &part("wing", "")).is_empty());
+    }
+
+    #[test]
+    fn saved_files_keep_their_warnings_when_another_plate_fails() {
+        let say = |saved: &[&str], problems: &[&str]| {
+            let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            export_message(&list(saved), list(problems), " It may fuse.", Path::new("out"))
+        };
+        assert!(say(&["a.gcode"], &[]).unwrap().contains("a.gcode in out. It may fuse."));
+        let mixed = say(&["a.gcode"], &["Plate 2: failed"]).unwrap_err();
+        assert!(mixed.contains("Plate 2: failed") && mixed.contains("It may fuse."));
+        assert_eq!(say(&[], &["Plate 2: failed"]).unwrap_err(), "Plate 2: failed", "nothing was saved");
     }
 
     #[test]

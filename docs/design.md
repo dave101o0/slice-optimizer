@@ -107,10 +107,10 @@ that isn't part of the app: the app follows the settings and doesn't measure it 
 
 - With layers above 0.28 mm, the thickest one measured, the gap has to be a full layer. The slicer makes gaps out of whole layers.
 - It isn't offered when the user picked `Z=0`, or when a part has its own bottom distance, because then the gap can't be promised.
-  For the same reason, a part with its own top or bottom distance rules out dropping the support filament for the whole project.
+  For the same reason, a part with its own top or bottom distance, or layers above 0.28 mm, rules out dropping the support filament.
 - Every choice gets a warning if supports can still touch a part below without an interface or a gap. That is worked out for each part on the plate from
   the settings it is sliced with: its own first, then the option's, then the project's. It uses the run's own copy of the project,
-  so it also covers projects that already had the problem and options from older runs.
+  so it also covers projects that already had the problem and options from older runs. If that copy can't be read, the window says so.
 
 ## Hold
 

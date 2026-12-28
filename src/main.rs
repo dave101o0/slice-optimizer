@@ -126,11 +126,18 @@ fn cli(
     };
     println!("{:<38}     {:>7} {:>5} {:>5} {:>5} {:>4} {:>4} {:>4} {:>4}", "", "time", "supp", "sPLA", "total", "swap", "air", "hold", "foot");
     let report = &run.info.report;
+    let below = |choice: &engine::Choice| {
+        let made_for: Vec<u32> = choice.results.keys().copied().collect();
+        engine::bottom_notes(&choice.changes, &choice.support, &project, &made_for)
+    };
     for choice in report.choices.iter().chain(report.options.iter().flat_map(|o| &o.choices)) {
         let name = if choice.suggested { format!("\n== {} (--export {})", choice.name, choice.id) } else { choice.name.clone() };
         println!("{name}");
         for (plate, outcome) in &choice.results {
             println!("{:<38}  #{plate} {}", "", show(outcome));
+        }
+        for note in below(choice) {
+            println!("   {note}");
         }
         if choice.suggested {
             println!("   turned: {}; more support: {}; no support filament: {}; settings: {:?}", !choice.turns.is_empty(),
@@ -141,9 +148,7 @@ fn cli(
             for (_, note) in report.base().map(|b| engine::hold_notes(choice, b)).unwrap_or_default() {
                 println!("   {note}");
             }
-            let made_for: Vec<u32> = choice.results.keys().copied().collect();
-            let below = engine::bottom_notes(choice, &project, &made_for);
-            for note in engine::support_notes(choice).into_iter().chain(below).chain(engine::ironing_notes(choice)) {
+            for note in engine::support_notes(choice).into_iter().chain(engine::ironing_notes(choice)) {
                 println!("   {note}");
             }
         }
@@ -159,6 +164,9 @@ fn cli(
         let (id, name, source) = (&trial.choice.id, &trial.choice.name, trial.source.label());
         let result = trial.choice.results.get(&trial.plate).map(show).unwrap_or_default();
         println!("{id:<14} {name:<24} {result} {} [{source}]", report.role(trial).unwrap_or(""));
+        for note in below(&trial.choice) {
+            println!("   {note}");
+        }
     }
     for plate in plates {
         for (n, trial) in report.top(plate).into_iter().enumerate() {

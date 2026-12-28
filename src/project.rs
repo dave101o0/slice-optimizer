@@ -166,6 +166,11 @@ impl Project {
         self.own_settings.iter().filter(|s| s.key == key).map(|s| s.name.as_str()).collect()
     }
 
+    /// Every value for a setting that a part has of its own.
+    pub fn own_values(&self, key: &str) -> Vec<&str> {
+        self.own_settings.iter().filter(|s| s.key == key).map(|s| s.value.as_str()).collect()
+    }
+
     /// A part's own value for a setting. The part is given by its id, as in `Plate::parts`.
     pub fn own_setting(&self, object: &str, key: &str) -> Option<&str> {
         self.own_settings.iter().find(|s| s.object == object && s.key == key).map(|s| s.value.as_str())
@@ -502,9 +507,17 @@ pub mod sample {
 
     /// The same, as a file that is still there afterwards.
     pub fn write(folder: &Path, settings: &str, part: &str, files: &[(&str, &str)]) -> PathBuf {
+        write_parts(folder, settings, &[part], files)
+    }
+
+    /// The same, with these parts on the plate.
+    pub fn write_parts(folder: &Path, settings: &str, parts: &[&str], files: &[(&str, &str)]) -> PathBuf {
         let path = folder.join("small.3mf");
-        let model = format!(r#"<config><object id="1">{part}</object><plate><metadata key="plater_id" value="1"/><model_instance>
-            <metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate></config>"#);
+        let objects: String = parts.iter().zip(1..).map(|(part, id)| format!(r#"<object id="{id}">{part}</object>"#)).collect();
+        let placed: String = (1..=parts.len())
+            .map(|id| format!(r#"<model_instance><metadata key="object_id" value="{id}"/><metadata key="instance_id" value="0"/></model_instance>"#))
+            .collect();
+        let model = format!(r#"<config>{objects}<plate><metadata key="plater_id" value="1"/>{placed}</plate></config>"#);
         let mut zip = ZipWriter::new(File::create(&path).unwrap());
         for (name, text) in [(SETTINGS, settings), (MODEL, &model)].iter().chain(files) {
             zip.start_file(*name, SimpleFileOptions::default()).unwrap();

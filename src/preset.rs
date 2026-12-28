@@ -159,6 +159,16 @@ pub fn least_bottom_gap(layer: f64) -> f64 {
     if layer <= TESTED_LAYER + CLOSE { LEAST_BOTTOM_GAP } else { layer }
 }
 
+/// The thickest layers in this project in mm, also of parts that have their own.
+pub fn thickest_layer(project: &Project) -> f64 {
+    project.setting(LAYER).into_iter().chain(project.own_values(LAYER)).filter_map(|v| v.parse().ok()).fold(0.0, f64::max)
+}
+
+/// Whether some layers are so thick that a gap of 0.2 mm may disappear.
+pub fn too_thick_for_a_gap(project: &Project) -> bool {
+    thickest_layer(project) > TESTED_LAYER + CLOSE
+}
+
 /// Whether supports that stand on a part touch it with neither an interface nor a gap in between,
 /// given how to look up the settings that part is sliced with.
 pub fn touches_below<'a>(setting: impl Fn(&str) -> Option<&'a str>) -> bool {

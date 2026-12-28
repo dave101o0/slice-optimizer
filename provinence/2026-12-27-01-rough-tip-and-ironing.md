@@ -139,7 +139,7 @@ the agent minimized it after it opened.
 - A first version of the fix was reviewed by a subagent, which found it missed parts with their own settings, new options made in an old run, and thick
   layers, and that it gave false alarms on older options. The rule above replaced it. A test then showed that a part without a name got no warning. Fixed.
 - Slices of the body with a 0.2 mm gap: 0 to 1 mm² of support straight on the part, with Slim and Snug at 0.16 and 0.28 mm layers. Without: 94 to 211 mm².
-- 129 tests pass, 6 of them new.
+- 129 tests passed, 6 of them new.
 - A run of the fixed app on `prints/200身-filament1.3mf`, around Z, one slice at a time: Balanced has the gap, 5h45m, 100 swaps, 0 mm² over air. That was with
   the first version of the fix, which sets the same gap for this project. Drawn in the final version, it has no warning, and the Balanced from 23:07 has one.
 
@@ -157,3 +157,20 @@ While the agent was working, the user added:
 
 **Done:** everything from this session and the record of 2026-12-26 session 5 is committed on the branch `support-gap-and-ironing` and pushed there,
 not to `main`, because the second review of the fix was still running. All tests passed right before. No keys or private email address were in the changes.
+Git had no name or address set on this computer. The two commits use the no-reply address of the earlier ones, given for those commands only.
+
+**The second review** found the rule right, and these leaks around it, all closed since:
+
+- When one plate failed, the message for the plates that were saved lost its warnings.
+- The command line listed rotations and single settings without the warning, and the Options tab didn't show it for what was picked there.
+- If the run's copy of the project couldn't be read, the check was skipped without a word.
+- With layers above 0.28 mm, options without support filament still used a gap of 0.2 mm.
+- The advice to set 2 bottom interface layers doesn't help if those are ordinary filament. It now names the distance to set.
+
+131 tests pass. These last changes were not reviewed again.
+
+## 8. Merge into main
+
+> yes, commit and merge into main
+
+This answers whether to commit the last fixes and merge the branch once the last real run is clean.

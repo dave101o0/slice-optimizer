@@ -571,7 +571,9 @@ impl App {
             ui.add_space(8.0);
             layer_choice(ui, project, picked);
             ui.add_space(8.0);
-            for note in picked.notes(project) {
+            let plates: Vec<u32> = self.selected.iter().copied().collect();
+            let below = engine::bottom_notes(&picked.pinned(), &Default::default(), project, &plates);
+            for note in picked.notes(project).into_iter().chain(below) {
                 ui.colored_label(WARN, RichText::new(note).small());
             }
             if other {
@@ -1050,8 +1052,15 @@ impl App {
                 ui.colored_label(WARN, text);
             }
             let plates: Vec<u32> = choice.results.keys().copied().collect();
-            for text in self.tested.iter().flat_map(|p| engine::bottom_notes(choice, p, &plates)) {
-                ui.colored_label(BAD, text);
+            match &self.tested {
+                Some(project) => {
+                    for text in engine::bottom_notes(&choice.changes, &choice.support, project, &plates) {
+                        ui.colored_label(BAD, text);
+                    }
+                }
+                None => {
+                    ui.colored_label(WARN, "This run's copy of the project cannot be read, so it was not checked whether supports may fuse to the part.");
+                }
             }
             for text in engine::ironing_notes(choice) {
                 ui.colored_label(WARN, text);
@@ -1735,7 +1744,7 @@ mod tests {
             s.texts.iter().any(|t| t.0.starts_with("Plate 1: supports that stand on"))
         };
         s.app.choice = BASE.into();
-        assert!(!shown(&mut s), "the run's copy of the project cannot be read");
+        assert!(!shown(&mut s) && s.texts.iter().any(|t| t.0.starts_with("This run's copy of the project cannot be read")));
         // A run from before this was checked: nothing about it is stored, only the project.
         let mut run = s.app.run.clone().unwrap();
         let bare = r#"{"enable_support": "1", "support_interface_bottom_layers": "0", "support_bottom_z_distance": "0"}"#;
