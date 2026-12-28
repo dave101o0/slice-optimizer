@@ -48,6 +48,9 @@ pub struct Metrics {
     /// How firmly each part is held, weakest first. Empty in older runs.
     #[serde(default)]
     pub hold: Vec<Hold>,
+    /// Support ironing is on, but the slicer left it out. False in runs stored before this was checked.
+    #[serde(default)]
+    pub not_ironed: bool,
 }
 
 impl Metrics {
@@ -111,11 +114,19 @@ enum Purpose {
     Model,
 }
 
+/// Orca gives ironing of supports and of the part the same label. Supports are ironed right after
+/// they are printed, so what came before tells them apart.
+const SUPPORT_IRONING: &str = "Support ironing";
+
+fn feature_after(before: Purpose, label: &str) -> &str {
+    if label == "Ironing" && before == Purpose::Support { SUPPORT_IRONING } else { label }
+}
+
 fn purpose(kind: &str) -> Purpose {
     match kind {
         "" | "Custom" => Purpose::Ignore,
         "Prime tower" | "Wipe tower" => Purpose::Tower,
-        "Support" | "Support interface" | "Support transition" => Purpose::Support,
+        "Support" | "Support interface" | "Support transition" | SUPPORT_IRONING => Purpose::Support,
         "Brim" | "Skirt" => Purpose::Edge,
         _ => Purpose::Model,
     }
@@ -126,11 +137,16 @@ fn preview_layer(kind: &str) -> Option<Layer> {
     match kind {
         "Outer wall" | "Overhang wall" | "Top surface" | "Bottom surface" | "Bridge" | "Ironing"
         | "Gap infill" => Some(Layer::Model),
-        "Support interface" => Some(Layer::Interface),
+        "Support interface" | SUPPORT_IRONING => Some(Layer::Interface),
         "Support" | "Support transition" => Some(Layer::Support),
         "Prime tower" | "Wipe tower" => Some(Layer::Tower),
         _ => None,
     }
+}
+
+/// Whether support ironing was asked for and left out, although there is an interface to iron.
+fn ironing_left_out(setting: Option<&str>, interface: bool, ironing: bool) -> bool {
+    setting == Some("1") && interface && !ironing
 }
 
 #[derive(Default)]
@@ -174,6 +190,7 @@ pub fn analyse(text: &str) -> Result<(Metrics, Preview), String> {
     let mut settings: HashMap<&str, &str> = HashMap::new();
     let (mut seconds, mut total, mut swaps) = (None, None, None);
     let mut tool_changes = 0;
+    let (mut interface, mut ironing) = (false, false);
 
     let mut objects: HashMap<&str, u16> = HashMap::new();
     let mut object = 0u16;
@@ -196,7 +213,7 @@ pub fn analyse(text: &str) -> Result<(Metrics, Preview), String> {
         }
         if let Some(comment) = line.strip_prefix(';') {
             if let Some(k) = comment.strip_prefix("TYPE:") {
-                feature = k.trim();
+                feature = feature_after(kind, k.trim());
                 kind = purpose(feature);
                 shown = preview_layer(feature);
             } else if comment.starts_with("LAYER_CHANGE") {
@@ -219,7 +236,7 @@ pub fn analyse(text: &str) -> Result<(Metrics, Preview), String> {
                     "estimated printing time (normal mode)" => seconds = Some(parse_duration(value)),
                     "total filament used [g]" => total = value.parse::<f64>().ok(),
                     "total filament change" => swaps = value.parse::<u32>().ok(),
-                    "filament_density" | "filament_diameter" | "filament_is_support" | "printable_area" => {
+                    "filament_density" | "filament_diameter" | "filament_is_support" | "printable_area" | "support_ironing" => {
                         settings.insert(key, value);
                     }
                     _ => {}
@@ -275,6 +292,8 @@ pub fn analyse(text: &str) -> Result<(Metrics, Preview), String> {
                         continue;
                     }
                     *used.entry((tool.unwrap_or(0), kind as u8)).or_default() += extruded;
+                    interface |= feature == "Support interface";
+                    ironing |= feature == SUPPORT_IRONING;
                     if kind == Purpose::Tower {
                         let b = tower_box.get_or_insert([x, y, x, y]);
                         *b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
@@ -378,6 +397,7 @@ pub fn analyse(text: &str) -> Result<(Metrics, Preview), String> {
         warnings,
         air: Some(air.finish(&mut preview)),
         hold: meter.finish(&objects),
+        not_ironed: ironing_left_out(settings.get("support_ironing").copied(), interface, ironing),
     };
     Ok((metrics, preview.finish()))
 }
@@ -421,6 +441,21 @@ mod tests {
     }
 
     #[test]
+    fn ironed_supports_are_not_part_of_the_model() {
+        // Both are printed with the fourth filament, which is marked as support material.
+        let file = |before: &str| {
+            format!(
+                "M83\nT3\n;LAYER_CHANGE\n;TYPE:{before}\nG1 Z5\nG1 X100 Y100\nG1 X110 Y100 E1\n;TYPE:Ironing\nG1 X100 Y100 E1\n\
+                 ; filament_is_support = 0,0,0,1\n; estimated printing time (normal mode) = 1m\n"
+            )
+        };
+        let m = analyse(&file("Support interface")).unwrap().0;
+        assert!(m.misused_g == 0.0 && m.support_g > 0.0 && m.hold.is_empty(), "{m:?}");
+        let m = analyse(&file("Top surface")).unwrap().0;
+        assert!(m.misused_g > 0.0 && m.support_g == 0.0 && m.hold.len() == 1, "{m:?}");
+    }
+
+    #[test]
     fn tower_through_model_is_flagged() {
         let text = sample("1.5", "5").replace("X110 Y100 E1", "X10 Y10 E1");
         assert!(analyse(&text).unwrap().0.warnings.contains(&Warning::TowerOverlap));
@@ -438,6 +473,26 @@ mod tests {
     }
 
     #[test]
+    fn support_ironing_that_was_left_out_is_reported() {
+        let file = |features: &[&str], setting: &str| {
+            let lines: String = features.iter().map(|f| format!(";TYPE:{f}\nG1 X50 Y50\nG1 X60 Y50 E1\n")).collect();
+            format!("{}{lines}{setting}", sample("1.5", "5"))
+        };
+        let left_out = |features: &[&str], setting: &str| analyse(&file(features, setting)).unwrap().0.not_ironed;
+        let on = "; support_ironing = 1\n";
+        assert!(left_out(&["Support interface"], on));
+        assert!(!left_out(&["Support interface", "Ironing"], on));
+        assert!(!left_out(&["Support interface", "Ironing", "Ironing"], on));
+        assert!(left_out(&["Support interface", "Top surface", "Ironing"], on), "only the part is ironed");
+        assert!(!left_out(&["Support interface"], "; support_ironing = 0\n"));
+        assert!(!left_out(&["Support interface"], ""), "a slicer without the setting");
+        assert!(!left_out(&[], on) && !left_out(&["Support"], on), "nothing to iron");
+        assert!(left_out(&["Support interface"], "; support_ironing = 1\n; support_ironing_flow = 10%\n"), "a setting with a longer name");
+        let unprinted = file(&["Support interface"], on).replace("X60 Y50 E1", "X60 Y50");
+        assert!(!analyse(&unprinted).unwrap().0.not_ironed, "a label without printing");
+    }
+
+    #[test]
     fn rejects_files_without_an_estimate() {
         assert!(analyse("G1 X1 Y1 E1\n").is_err());
     }
@@ -452,7 +507,8 @@ fn measure_files() {
         let text = std::fs::read(file).unwrap();
         let start = std::time::Instant::now();
         let (m, _) = analyse(&String::from_utf8_lossy(&text)).unwrap();
-        println!("{file}: {:.1} mm2 over air, {:.3?}, {} swaps, {:?}, {:?}", m.over_air(), m.hold, m.swaps, m.warnings, start.elapsed());
+        println!("{file}: {:.1} mm2 over air, {:.3?}, {} swaps, {:?}, supports not ironed: {}, {:?}",
+            m.over_air(), m.hold, m.swaps, m.warnings, m.not_ironed, start.elapsed());
         for s in m.air.unwrap().spots.iter().take(5) {
             println!("    {:.1} mm2 at x{} y{} z{}, up to {} mm out", s.area, s.x, s.y, s.z, s.reach);
         }

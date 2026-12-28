@@ -23,7 +23,7 @@ TOOL = re.compile(r"T(\d+)$")
 SETTING = re.compile(r"; (filament_is_support|filament_density|filament_diameter|prime_volume"
                      r"|wipe_tower_filament)\s*=\s*(.*)")
 TOWER = ("prime tower", "wipe tower")
-ALLOWED = ("support interface",)
+ALLOWED = ("support interface", "support ironing")
 IGNORED = ("", "custom")      # start-up priming
 WASTE_TOLERANCE = 0.05        # grams
 
@@ -43,7 +43,10 @@ def analyse(path):
                 continue
             if line[0] == ";":
                 if line.startswith(";TYPE:"):
-                    kind = line[6:].strip().lower()
+                    label = line[6:].strip().lower()
+                    # Orca labels ironing of supports and of the part the same. Supports are ironed right after printing.
+                    ironed = label == "ironing" and kind.startswith("support")
+                    kind = "support ironing" if ironed else label
                 elif line.startswith("; CP ") or line.startswith("; WIPE_TOWER"):
                     section = line[2:]
                 else:

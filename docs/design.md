@@ -95,6 +95,23 @@ to 30% more in Aggressive.
 For most checks, an option passes if it's no worse than the current settings. Hold is stricter: being as bad as now is
 only accepted when the picked rotation has no better way. The looser rule was tried first, and Balanced kept the setup that had failed.
 
+A plate can also carry a note that rules nothing out: **support ironing is on, but Orca left it out**. The app reads this from
+the sliced file: the setting is on, there is a support interface, and it isn't ironed. Snapmaker Orca 2.4.3 has no
+ironing for tree supports in the Slim, Strong or Hybrid style, and doesn't say so. Ironing of supports and of the part have the same
+label. Supports are ironed right after they are printed, so ironing that follows a support counts as support.
+
+**No bottom interface** always comes with a gap of at least 0.2 mm under the supports. Supports that stand on the part would otherwise be printed
+straight onto it in the same filament, and can fuse. Balanced did that to the body `UG06_C-22`, whose project has no gap, on about 117 mm². With a
+gap of 0.2 mm it was 0 to 1 mm², in Slim and Snug supports, at 0.16 and 0.28 mm layers. That was measured on that one part, with a script
+that isn't part of the app: the app follows the settings and doesn't measure it in the sliced file.
+
+- With layers above 0.28 mm, the thickest one measured, the gap has to be a full layer. The slicer makes gaps out of whole layers.
+- It isn't offered when the user picked `Z=0`, or when a part has its own bottom distance, because then the gap can't be promised.
+  For the same reason, a part with its own top or bottom distance rules out dropping the support filament for the whole project.
+- Every choice gets a warning if supports can still touch a part below without an interface or a gap. That is worked out for each part on the plate from
+  the settings it is sliced with: its own first, then the option's, then the project's. It uses the run's own copy of the project,
+  so it also covers projects that already had the problem and options from older runs.
+
 ## Hold
 
 The nozzle pushes a part sideways, and the push levers harder the taller the part gets. Hold is the resistance of the
@@ -103,10 +120,14 @@ contact area to tipping over its weakest side, divided by the part's height.
 - The part's own first layer counts in full.
 - Support contact counts for 2%, because it is made to break off.
 - Brims don't count. In the failed print the brim stayed on the bed and the part tore away from it.
-- A part with less than 10 mm² of its own on the bed relies on supports alone. That counts against it a little, even
-  with a good score. It turned out too little to change plate 3, see [backlog.md](../backlog.md). Since 0.7 such a part is
-  marked **on supports only** and is never called sturdy, unless its small foot scores 1.0 by itself, as for a low part.
-  The warning doesn't change which rotation is picked.
+- A part relies on **supports only** when its own foot, scored without supports, holds less than 0.5. With less than 10 mm² on the
+  bed it needs 1.0, which a low part can reach. Such a part is never called sturdy, and comes after every rotation that has a real
+  foot, however quick it is. If no rotation has one, it is still offered, with the warning.
+
+Before 2026-12-27 only the 10 mm² counted, and it didn't change the order. The body `UG06_C-22` turned Y 225° passed: it had
+14 mm² on the bed, as an edge of two lines side by side, 14.5 mm long. Supports lifted its hold to 9.8, but its own foot scored 0.01.
+It printed with a messy edge, and the user stopped it at about 30 of 116 mm. Of the 69 rotations tried for that part, 29 have a foot
+that scores 0.5 or more, and all of those score at least 0.7. The one below them scores 0.12, so the exact limit hardly matters there.
 
 **How far to trust it:** the scale rests on one failed print, and the 2% is a guess. Lying the helmet on its side came
 first at every weight tried from 0 to 30%, but the order below that changed. It can't see a dirty bed, a wrong
@@ -264,10 +285,38 @@ failed. The 5 best of 23, with full support:
 No angle around X gives this helmet both a foot of its own and a hold of 1.0. Lying on its side does, and that takes a
 turn around Y.
 
+### Support styles
+
+`UG06_C-22`, 0.28 mm layers, a filament 2 interface with Z=0, *Support critical regions only* on. Nothing prints over air unless noted.
+None of it has been printed, except the first row up to 30 mm.
+
+| Way up | Supports | Angle | Time | Swaps | Own foot | Interface ironed |
+|---|---|---|---|---|---|---|
+| Y 225°, as printed | Slim tree | 32 | 6h27m | 234 | 14 mm² | No |
+| The same with a wedge of support filament under the edge | Slim tree | 32 | 6h32m | 252 | 14 mm² and the wedge | No |
+| As designed | Slim tree | 25 | 6h18m | 192 | 541 mm² | No |
+| **As designed** | **Snug** | **25** | **6h10m** | **202** | **541 mm²** | **Yes** |
+| As designed, 0.20 mm layers | Snug | 25 | 7h35m | 246 | 541 mm² | Yes |
+| As designed, Z 45° | Organic | 32 | 7h29m | 184 | 556 mm² | Yes |
+| As designed, Z 45° | Grid | 32 | 7h53m | 302 | 556 mm² | Yes |
+| Y 90° | Snug | 30 | 6h22m | 266 | 1198 mm² | Yes |
+| Y 90°, 5.5 mm² over air | Snug | 25 | 6h01m | 200 | 1198 mm² | Yes |
+| Y 90° | Organic | 32 | 9h16m | 348 | 1198 mm² | Yes |
+
+The way up matters more for smooth walls than the style. As designed, 49,000 mm² of the part is vertical or steep and 800 mm² of its
+undersides slope gently, where layers show as wide steps. At Y 225° that is 32,000 and 4,500 mm².
+
 ## Things to know about Orca
 
 - The command line refuses projects with post-processing scripts, so copies for slicing leave them out.
 - Its own tower conflict check gives false alarms there. The app passes `--no-check` and uses its own.
+- *Ironing Support Interface* does nothing for Slim, Strong and Hybrid tree supports in 2.4.3. It works for Organic, Snug and Grid.
+  The source of 2.5.0 beta adds it for the others, which hasn't been tried.
+- With Snug supports, one of the slices stopped with an error about the prime tower (`append_tcr2 unexpected toolchange`): turned Z 45°
+  at a support angle of 32. The same at 25 worked.
+- Ironing smooths each layer, not the steps between layers. On a face that slopes 11°, layers of 0.28 mm leave steps 1.4 mm wide,
+  and layers of 0.16 mm leave 0.8 mm.
+- *Support threshold angle* supports faces that slope less than that from flat, plus 1°. At 35 or lower, a 45° face gets nothing.
 - Supports painted by hand turn with the part, and may end up in the wrong place.
 - `--orient 1` prints the direction it chose to the log, but doesn't save it. The app works out the placement itself.
 

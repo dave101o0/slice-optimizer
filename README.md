@@ -88,6 +88,9 @@ Every rotation and option is sliced with what you pick, and none of them changes
 filament or Z=0 picked, Balanced and Aggressive no longer drop the support filament. **Current** stays your project
 as it is, so you see what the presets gain. They go into the projects and G-code you save.
 
+Balanced and Aggressive may leave out the interface where supports stand on the part. They then leave a gap of at least
+0.2 mm there, so the support doesn't fuse to it. With Z=0 picked, that interface stays.
+
 With Z=0 and a filament that isn't marked as support material in Orca, the app warns that supports may fuse to the
 part. A part with its own value for one of these settings keeps it, and the app names it. Opening another project
 clears the presets, and opening a past run brings back the ones it used.
@@ -125,8 +128,9 @@ one where the part itself touches the bed is preferred.
 
 The scale is an estimate based on that one failed print. It knows nothing about a dirty bed,
 the wrong temperature or a filament that sticks badly. A tall part can also score well while
-resting almost only on supports. That is marked **on supports only**: how well supports hold is a
-guess, so treat its score with care and check the first layer in Orca.
+resting almost only on supports. That is marked **on supports only**, and comes after every
+rotation with a real foot. A body that stood on a thin edge like this came out messy there. How well supports hold is a
+guess, so pick another rotation if there is one.
 
 ## Swaps against stability
 

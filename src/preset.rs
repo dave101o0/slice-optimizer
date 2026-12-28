@@ -13,8 +13,16 @@ pub const THICKEST: f64 = 0.7;
 const CLOSE: f64 = 1e-6;
 
 const INTERFACE: &str = "support_interface_filament";
-const TOP_GAP: &str = "support_top_z_distance";
+pub const TOP_GAP: &str = "support_top_z_distance";
 const LAYER: &str = "layer_height";
+pub const BOTTOM_GAP: &str = "support_bottom_z_distance";
+pub const BOTTOM_LAYERS: &str = "support_interface_bottom_layers";
+const TOP_LAYERS: &str = "support_interface_top_layers";
+/// The least space, in mm, under a support that stands on the part without an interface. Next to no
+/// support touched the part in the slices tried with it, which had layers up to `TESTED_LAYER`.
+pub const LEAST_BOTTOM_GAP: f64 = 0.2;
+/// In mm. The slicer makes gaps out of whole layers, so with thicker ones the gap has to be a full layer.
+pub const TESTED_LAYER: f64 = 0.28;
 
 /// The space between a support and the part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -48,7 +56,7 @@ impl Gap {
         let (distance, spacing) = self.values();
         [
             (TOP_GAP, distance),
-            ("support_bottom_z_distance", distance),
+            (BOTTOM_GAP, distance),
             ("support_interface_spacing", spacing),
             ("support_bottom_interface_spacing", spacing),
         ]
@@ -130,16 +138,12 @@ impl Preset {
 
     /// A warning when supports touch the part in a plastic that may not let go of it.
     fn fusing(&self, project: &Project) -> Option<String> {
-        let pinned = self.pinned();
-        let number = |key: &str| {
-            let picked = pinned.iter().find(|c| c.0 == key).map(|c| c.1.as_str());
-            picked.or(project.setting(key))?.parse::<f64>().ok()
-        };
+        let used = project.with(&self.pinned());
         let supported = project.setting("enable_support") == Some("1") || !project.parts_with_own("enable_support").is_empty();
-        if !supported || number(TOP_GAP)?.abs() > CLOSE {
+        if !supported || used.number(TOP_GAP)?.abs() > CLOSE {
             return None;
         }
-        let interface = number(INTERFACE).unwrap_or(0.0) as u32;
+        let interface = used.number(INTERFACE).unwrap_or(0.0) as u32;
         let what = match project.filaments().into_iter().find(|f| f.number == interface) {
             Some(f) if f.support => return None,
             Some(f) => format!("Filament {interface} ({}) is not marked as support material in Orca", f.kind),
@@ -148,6 +152,24 @@ impl Preset {
         Some(format!("{what}, and with Z=0 there is no gap. Supports may fuse to the part and tear it when you \
             remove them. Pick a support filament or the {} instead.", Gap::Break.label()))
     }
+}
+
+/// The least space under a support without an interface, in mm, for this layer height.
+pub fn least_bottom_gap(layer: f64) -> f64 {
+    if layer <= TESTED_LAYER + CLOSE { LEAST_BOTTOM_GAP } else { layer }
+}
+
+/// Whether supports that stand on a part touch it with neither an interface nor a gap in between,
+/// given how to look up the settings that part is sliced with.
+pub fn touches_below<'a>(setting: impl Fn(&str) -> Option<&'a str>) -> bool {
+    let number = |key: &str| setting(key)?.parse::<f64>().ok();
+    // Less than none means as many as on top.
+    let layers = number(BOTTOM_LAYERS).and_then(|n| if n < 0.0 { number(TOP_LAYERS) } else { Some(n) });
+    let least = least_bottom_gap(number(LAYER).unwrap_or(0.0));
+    setting("enable_support") == Some("1")
+        && setting("support_on_build_plate_only") != Some("1")
+        && layers.is_some_and(|n| n < CLOSE)
+        && number(BOTTOM_GAP).unwrap_or(0.0) < least - CLOSE
 }
 
 /// The layer heights that this project's printer can do with every nozzle it has.
@@ -268,6 +290,27 @@ mod tests {
         let small = set(r#"top_z_distance": "0""#, r#"top_z_distance": "0.05""#);
         assert!(!warns(interface(1), &small) && warns(Preset { gap: Some(Gap::Zero), ..interface(1) }, &small));
         assert!(!warns(interface(1), &project("{}")), "nothing is known");
+    }
+
+    #[test]
+    fn supports_touch_below_without_an_interface_and_a_gap() {
+        let touches = |settings: &[(&str, &str)]| {
+            touches_below(|key| settings.iter().find(|s| s.0 == key).map(|s| s.1).or((key == "enable_support").then_some("1")))
+        };
+        let text = |mm: f64| mm.to_string();
+        let with = |layer: f64, gap: f64| touches(&[(BOTTOM_LAYERS, "0"), (LAYER, &text(layer)), (BOTTOM_GAP, &text(gap))]);
+        for layer in [0.08, TESTED_LAYER - 0.01, TESTED_LAYER] {
+            assert!(with(layer, 0.0) && with(layer, LEAST_BOTTOM_GAP - 0.01), "{layer}");
+            assert!(!with(layer, LEAST_BOTTOM_GAP) && !with(layer, LEAST_BOTTOM_GAP + 0.01), "{layer}");
+        }
+        let thick = TESTED_LAYER + 0.01;
+        assert!(with(thick, LEAST_BOTTOM_GAP) && with(thick, thick - 0.01) && !with(thick, thick), "a full layer");
+        assert!(touches(&[(BOTTOM_LAYERS, "0")]), "a gap that is missing is no gap");
+        assert!(!touches(&[(BOTTOM_LAYERS, "1")]), "an interface lies in between");
+        assert!(touches(&[(BOTTOM_LAYERS, "-1"), (TOP_LAYERS, "0")]) && !touches(&[(BOTTOM_LAYERS, "-1"), (TOP_LAYERS, "3")]), "as on top");
+        assert!(!touches(&[]) && !touches(&[(BOTTOM_LAYERS, "-1")]), "nothing is known");
+        assert!(!touches(&[(BOTTOM_LAYERS, "0"), ("enable_support", "0")]), "no supports");
+        assert!(!touches(&[(BOTTOM_LAYERS, "0"), ("support_on_build_plate_only", "1")]), "they never stand on a part");
     }
 
     #[test]

@@ -141,7 +141,9 @@ fn cli(
             for (_, note) in report.base().map(|b| engine::hold_notes(choice, b)).unwrap_or_default() {
                 println!("   {note}");
             }
-            for note in engine::support_notes(choice) {
+            let made_for: Vec<u32> = choice.results.keys().copied().collect();
+            let below = engine::bottom_notes(choice, &project, &made_for);
+            for note in engine::support_notes(choice).into_iter().chain(below).chain(engine::ironing_notes(choice)) {
                 println!("   {note}");
             }
         }

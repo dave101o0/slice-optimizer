@@ -137,10 +137,14 @@ impl Hold {
         self.part.split(" id:").next().unwrap_or("")
     }
 
-    /// Whether it stands on supports alone, so that its score rests on a guess. A small, low part
-    /// can have a tiny foot and still stand well on it.
+    /// Whether it stands on supports alone, so that its score rests on a guess. A thin edge can have
+    /// more than `FOOT` and hold nothing: 14.5 mm of two lines wide scored 0.01 under a 116 mm part,
+    /// and came out messy. A small, low part can have a tiny foot and still stand well on it.
     pub fn on_supports(&self) -> bool {
-        self.foot < FOOT && self.own.is_none_or(|own| own < STURDY)
+        match self.own {
+            Some(own) => own < SHAKY || (self.foot < FOOT && own < STURDY),
+            None => self.foot < FOOT,
+        }
     }
 }
 
@@ -150,7 +154,7 @@ const FOOT: f64 = 10.0;
 /// From 0 when everything is sturdy to 1 when nothing is held at all. How well supports hold is
 /// only an estimate, so relying on them alone counts a little even if the score is good.
 pub fn shakiness(list: &[Hold]) -> f64 {
-    let one = |h: &Hold| (1.0 - h.score / STURDY).max(if h.foot < FOOT { 0.25 } else { 0.0 });
+    let one = |h: &Hold| (1.0 - h.score / STURDY).max(if h.on_supports() { 0.25 } else { 0.0 });
     list.iter().map(one).sum::<f64>() / list.len().max(1) as f64
 }
 
@@ -184,13 +188,29 @@ mod tests {
     #[test]
     fn a_part_on_supports_alone_is_recognised() {
         let part = |foot, own| Hold { score: 2.0, foot, own, ..Default::default() }.on_supports();
-        assert!(part(FOOT - 0.01, Some(0.1)) && !part(FOOT, Some(0.1)) && !part(FOOT + 0.01, Some(0.1)));
+        assert!(part(FOOT - 0.01, Some(SHAKY)) && !part(FOOT, Some(SHAKY)) && !part(FOOT + 0.01, Some(SHAKY)));
+        assert!(part(500.0, Some(SHAKY - 0.01)) && !part(500.0, Some(SHAKY + 0.01)), "a foot that does not hold is no foot");
         assert!(part(1.0, Some(STURDY - 0.01)) && !part(1.0, Some(STURDY)), "a low part can stand on a tiny foot");
         assert!(part(1.0, None) && !part(50.0, None), "runs from before the score of the foot was kept");
         // The same 3 x 3 mm foot under a tall and a low part.
         assert!(tower(3.0, 55.0).on_supports() && !tower(3.0, 1.0).on_supports());
         let old: Hold = serde_json::from_str(r#"{"part":"a","score":1.5,"foot":2.0,"height":50.0}"#).unwrap();
         assert!(old.own.is_none() && old.on_supports());
+    }
+
+    #[test]
+    fn a_thin_edge_is_no_foot() {
+        // The body that was printed on 2026-12-27: two lines of 14.5 mm, supports around them, 116 mm tall.
+        let mut m = Meter::default();
+        for y in [0.0, 0.5] {
+            m.line(false, 1, 1, [0.0, y], [14.5, y], 0.5, 0.2);
+        }
+        slab(&mut m, true, 1, 20, 60.0, 4.0);
+        slab(&mut m, false, 1, 21, 60.0, 4.2);
+        m.line(false, 1, 99, [0.0, 0.0], [1.0, 0.0], 0.5, 116.0);
+        let h = m.finish(&HashMap::new()).remove(0);
+        assert!(h.foot > FOOT && h.score > STURDY && h.on_supports(), "{h:?}");
+        assert!(!tower(20.0, 116.0).on_supports());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Slices variations of a project, measures them and builds recommendations.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,7 +15,7 @@ use crate::air::{Air, MIN_AREA};
 use crate::gcode::{self, Metrics, Warning};
 use crate::hold::{as_firm_as, firm_enough, shakiness, Hold, SHAKY, STURDY};
 use crate::orient::{self, Axes, Rotation, Source, Turning, AXIS_TURNS, PER_SOURCE, STEPS};
-use crate::preset::{Gap, Preset, THICKEST};
+use crate::preset::{least_bottom_gap, touches_below, Gap, Preset, BOTTOM_GAP, BOTTOM_LAYERS, THICKEST, TOP_GAP};
 use crate::project::{Changes, Part, PlateChanges, Project};
 use crate::store::{self, Info, Run};
 
@@ -96,6 +96,11 @@ impl Choice {
 /// Whether a part of this rotation stands on supports alone.
 fn stilted(trial: &Trial) -> bool {
     trial.choice.results.values().flatten().any(|m| m.on_supports().next().is_some())
+}
+
+/// Whether any part has no foot that holds it, whatever its score.
+fn footless(m: &Metrics) -> bool {
+    m.hold.iter().any(Hold::on_supports)
 }
 
 /// One rotation of one plate that was sliced, whether or not it was any good.
@@ -321,11 +326,57 @@ pub fn support_notes(choice: &Choice) -> Vec<String> {
             let name = if h.name().is_empty() { "a part" } else { h.name() };
             format!(
                 "Plate {plate}: {name} is {:.0} mm tall and stands on its supports alone, with {:.0} mm\u{b2} of its own on the bed. \
-                 Its hold of {:.1} is a guess, because no print has shown how well supports hold.",
+                 Its first layers can come out messy, and its hold of {:.1} is a guess, because no print has shown how well supports hold.",
                 h.height, h.foot, h.score,
             )
         })
         .collect()
+}
+
+/// Plates where support ironing is on but was not done, which nothing in Orca points out.
+pub fn ironing_notes(choice: &Choice) -> Vec<String> {
+    let measured = choice.results.iter().filter_map(|(plate, o)| Some((plate, o.as_ref().ok()?)));
+    measured
+        .filter(|(_, m)| m.not_ironed)
+        .map(|(plate, _)| {
+            format!(
+                "Plate {plate}: support ironing is on, but Orca left it out, so it does not make undersides smoother. \
+                 Snapmaker Orca 2.4.3 does not iron tree supports in the Slim, Strong or Hybrid style.",
+            )
+        })
+        .collect()
+}
+
+/// Parts that supports may fuse to where they stand on them, with the settings this choice is sliced
+/// with. `project` has to be the one that was tested.
+pub fn bottom_notes(choice: &Choice, project: &Project, plates: &[u32]) -> Vec<String> {
+    project
+        .plates
+        .iter()
+        .filter(|p| plates.contains(&p.number))
+        .filter_map(|p| {
+            let touched: BTreeSet<&str> = p
+                .parts()
+                .filter(|(object, _)| touches_below(|key| sliced_with(choice, project, p.number, object, key)))
+                .map(|(_, name)| if name.is_empty() { "a part" } else { name })
+                .collect();
+            (!touched.is_empty()).then(|| {
+                let names = touched.into_iter().collect::<Vec<_>>().join(", ");
+                format!(
+                    "Plate {}: supports that stand on {names} have no interface and too small a gap below them, so they may fuse. \
+                     Pick another option, or set 2 bottom interface layers in Orca.",
+                    p.number,
+                )
+            })
+        })
+        .collect()
+}
+
+/// The value a part is sliced with: what is written on the part comes before the whole project.
+fn sliced_with<'a>(choice: &'a Choice, project: &'a Project, plate: u32, object: &str, key: &str) -> Option<&'a str> {
+    let last = |changes: &'a Changes| changes.iter().rev().find(|c| c.0 == key).map(|c| c.1.as_str());
+    let on_part = choice.support.get(&plate).and_then(last).or_else(|| project.own_setting(object, key));
+    on_part.or_else(|| last(&choice.changes)).or_else(|| project.setting(key))
 }
 
 /// Whether clearly more prints over air than before. Tree supports vary a little by themselves.
@@ -434,14 +485,20 @@ fn levers(project: &Project, base: &Metrics) -> Vec<Lever> {
         if n("support_interface_top_layers").is_some_and(|v| v > 2.0) {
             add(Risk::Medium, "top", "2 top interface layers".into(), "slightly rougher undersides", &[("support_interface_top_layers", "2")]);
         }
-        if n("support_interface_bottom_layers").is_some_and(|v| v != 0.0) {
-            add(Risk::Medium, "bottom", "No bottom interface".into(), "marks where supports stand on the model", &[("support_interface_bottom_layers", "0")]);
+        // The gap for the whole project misses a part that has its own.
+        if n(BOTTOM_LAYERS).is_some_and(|v| v != 0.0) && project.parts_with_own(BOTTOM_GAP).is_empty() {
+            let gap = n(BOTTOM_GAP).unwrap_or(0.0).max(least_bottom_gap(n("layer_height").unwrap_or(0.0))).to_string();
+            add(
+                Risk::Medium, "bottom", "No bottom interface".into(), "a gap instead; marks where supports stand on the model",
+                &[(BOTTOM_LAYERS, "0"), (BOTTOM_GAP, &gap)],
+            );
         }
         if project.setting("support_on_build_plate_only") == Some("0") {
             add(Risk::High, "plate", "Supports from bed only".into(), "areas above the model get no support", &[("support_on_build_plate_only", "1")]);
         }
         // 0 means "whatever filament is already printing", so supports cause no swaps.
-        if base.special_g > 0.0 && n("support_interface_filament").is_some_and(|v| v != 0.0) {
+        let own_gap = [TOP_GAP, BOTTOM_GAP].iter().any(|k| !project.parts_with_own(k).is_empty());
+        if base.special_g > 0.0 && n("support_interface_filament").is_some_and(|v| v != 0.0) && !own_gap {
             add(
                 Risk::High, "interface", "No support filament (0.2 mm gap)".into(),
                 "harder removal, rougher undersides",
@@ -1143,6 +1200,8 @@ fn rank(m: &Metrics, base: &Metrics) -> Option<(usize, f64)> {
     }
     let least = [STURDY * MARGIN, STURDY, SHAKY];
     let level = least.iter().position(|least| m.hold.iter().all(|h| h.score >= *least))?;
+    // After everything with a foot of its own: how well supports hold is a guess.
+    let level = if footless(m) { least.len() } else { level };
     Some((level, risky_score(m, base, 1.0)))
 }
 
@@ -1153,7 +1212,10 @@ fn best_rotations(tried: &[(&Metrics, &Vec<Rotation>)], base: &Metrics) -> Optio
         tried
             .iter()
             .filter(|(m, _)| safe(m, base) && !more_air(m, base) && keep(m))
-            .min_by(|x, y| risky_score(x.0, base, caution).total_cmp(&risky_score(y.0, base, caution)))
+            .min_by(|x, y| {
+                let cost = |m| risky_score(m, base, caution);
+                footless(x.0).cmp(&footless(y.0)).then(cost(x.0).total_cmp(&cost(y.0)))
+            })
             .map(|t| t.1.clone())
     };
     let quick = best(&|m| firm_enough(&m.hold, false), DARING)
@@ -1180,18 +1242,18 @@ fn mix(parts: &[Tries], results: &[Vec<Hold>], now: &[Hold], sturdy: bool) -> Op
         if !unique(&part.name) {
             return None;
         }
-        // Its score, and how much its cost counts because of how it stands.
+        // Its score, how much its cost counts because of how it stands, and whether it has no foot.
         let score = |list: &[Hold]| {
             let h = list.iter().find(|h| h.name() == part.name)?;
-            Some((h.score, 1.0 + shakiness(std::slice::from_ref(h)) * if sturdy { 1.0 } else { DARING }))
+            Some((h.score, 1.0 + shakiness(std::slice::from_ref(h)) * if sturdy { 1.0 } else { DARING }, h.on_supports()))
         };
-        let stay = score(now).map(|(s, more)| (&None, more, s));
+        let stay = score(now).map(|(s, more, footless)| (&None, more, s, footless));
         let turned = part.turns.iter().zip(results).filter_map(|((turn, cost), r)| {
-            let (s, more) = score(r)?;
-            Some((turn, *cost * more, s))
+            let (s, more, footless) = score(r)?;
+            Some((turn, *cost * more, s, footless))
         });
-        let all: Vec<(&Option<Rotation>, f64, f64)> = stay.into_iter().chain(turned).collect();
-        let cheapest = all.iter().filter(|t| t.2 >= least).min_by(|a, b| a.1.total_cmp(&b.1));
+        let all: Vec<(&Option<Rotation>, f64, f64, bool)> = stay.into_iter().chain(turned).collect();
+        let cheapest = all.iter().filter(|t| t.2 >= least).min_by(|a, b| a.3.cmp(&b.3).then(a.1.total_cmp(&b.1)));
         let (turn, ..) = cheapest.or_else(|| all.iter().max_by(|a, b| a.2.total_cmp(&b.2)))?;
         picked.extend((*turn).clone());
     }
@@ -1527,7 +1589,7 @@ fn run_export(
     if project.has_scripts() {
         note += " The project's post-processing scripts were not run.";
     }
-    for text in run.info.report.preset_notes.iter().filter(|_| choice.id != BASE) {
+    for text in run.info.report.preset_notes.iter().filter(|_| choice.id != BASE).cloned().chain(bottom_notes(choice, &project, plates)) {
         note += &format!(" {text}");
     }
     Ok(format!("Saved {} in {}.{note} Check it in Orca's preview before printing.", saved.join(", "), target.display()))
@@ -1861,6 +1923,38 @@ mod tests {
         assert_eq!(top(&around_x(tried)), ["4", "2", "3", "0", "5"], "the one below the least offered is left out");
     }
 
+    /// Sturdy by its supports, on a foot that holds this much.
+    fn on_foot(seconds: f64, own: f64) -> Metrics {
+        let hold = vec![Hold { score: 9.8, foot: 14.1, height: 116.0, own: Some(own), ..Default::default() }];
+        Metrics { hold, ..way(0, seconds, 0.0).metrics }
+    }
+
+    #[test]
+    fn a_part_without_a_foot_comes_after_every_part_with_one() {
+        let shaky = held(way(0, 95.0, 0.0), SHAKY).metrics;
+        let list = [on_foot(10.0, 0.012), on_foot(90.0, SHAKY), on_foot(20.0, SHAKY - 0.01), shaky];
+        let report = around_x(list.iter().cloned().map(Ok).collect());
+        assert_eq!(top(&report), ["1", "3", "0", "2"]);
+        let base = held(way(0, 100.0, 0.0), 1.4).metrics;
+        let turns: Vec<Vec<Rotation>> = (0..list.len()).map(|n| vec![rotation(&n.to_string())]).collect();
+        let best = |keep: &[usize]| {
+            let tried: Vec<_> = keep.iter().map(|n| (&list[*n], &turns[*n])).collect();
+            best_rotations(&tried, &base).map(|(quick, sturdy)| (quick[0].transform.clone(), sturdy[0].transform.clone())).unwrap()
+        };
+        assert_eq!(best(&[0, 1, 2]), ("1".into(), "1".into()));
+        assert_eq!(best(&[0, 2]), ("0".into(), "0".into()), "still offered when nothing has a foot");
+    }
+
+    #[test]
+    fn parts_are_combined_from_rotations_with_a_foot() {
+        let parts = [tries("fin", &[Some("edge"), Some("flat")])];
+        let hold = |own| vec![Hold { part: "fin id:1 copy 0".into(), score: 9.0, foot: 14.1, height: 116.0, own: Some(own) }];
+        let now = [Hold { part: "fin id:1 copy 0".into(), score: 0.1, foot: 14.1, height: 116.0, own: Some(0.1) }];
+        let picked = |results: &[Vec<Hold>]| mix(&parts, results, &now, true).unwrap()[0].transform.clone();
+        assert_eq!(picked(&[hold(0.012), hold(20.0)]), "flat");
+        assert_eq!(picked(&[hold(20.0), hold(0.012)]), "edge");
+    }
+
     #[test]
     fn the_top_never_has_a_new_problem() {
         let good = held(way(0, 90.0, 0.0), 2.0).metrics;
@@ -1892,8 +1986,8 @@ mod tests {
 
     #[test]
     fn standing_on_supports_alone_is_pointed_out() {
-        let on = |foot, score| {
-            let hold = vec![Hold { part: "fin id:3 copy 0".into(), score, foot, height: 55.0, own: Some(0.1) }];
+        let on = |foot: f64, score| {
+            let hold = vec![Hold { part: "fin id:3 copy 0".into(), score, foot, height: 55.0, own: Some(foot / 50.0) }];
             Metrics { hold, ..way(0, 90.0, 0.0).metrics }
         };
         let mut report = around_x(vec![Ok(on(3.0, 1.2)), Ok(on(50.0, 1.2)), Ok(on(3.0, 0.8)), Err("failed".into())]);
@@ -1906,6 +2000,20 @@ mod tests {
             (report.rotations, report.sturdy_rotations) = ([(1, turns.clone())].into(), [(1, turns)].into());
             assert_eq!(report.role(&report.trials[n]), Some(name));
         }
+    }
+
+    #[test]
+    fn each_plate_without_the_ironing_it_asked_for_is_named() {
+        let plate = |not_ironed| Ok(Metrics { not_ironed, ..Default::default() });
+        let mut choice = measured("base", 100.0).choice(BASE, "");
+        let mut notes = |results: Vec<Outcome>| {
+            choice.results = (1..).zip(results).collect();
+            ironing_notes(&choice)
+        };
+        assert!(notes(vec![]).is_empty() && notes(vec![plate(false), Err("failed".into())]).is_empty());
+        let found = notes(vec![plate(true), plate(false), plate(true)]);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].starts_with("Plate 1: support ironing is on, but") && found[1].starts_with("Plate 3:"));
     }
 
     #[test]
@@ -2131,9 +2239,12 @@ mod tests {
             old.as_object_mut().unwrap().remove(field);
         }
         old["choices"][0].as_object_mut().unwrap().remove("turns");
+        let result = &mut old["choices"][0]["results"]["1"]["Ok"];
+        assert!(result.as_object_mut().unwrap().remove("not_ironed").is_some());
         let new: Report = serde_json::from_value(old).unwrap();
         assert!(new.trials.is_empty() && new.choices[0].turns.is_empty() && new.options.is_empty() && new.spread.is_empty());
         assert!(new.turning.is_none() && new.preset.is_empty() && new.preset_notes.is_empty());
+        assert!(ironing_notes(&new.choices[0]).is_empty());
     }
 
     /// Uses support filament, touching the part, in thin layers.
@@ -2159,6 +2270,91 @@ mod tests {
         }
         let gap = Preset { gap: Some(Gap::Break), ..none };
         assert!(names(gap) == (true, true) && gap.allows(&own_filament()), "the same gap as without support filament");
+    }
+
+    /// The changes that take the bottom interface away, if that is offered for this project.
+    fn no_bottom(project: &Project, preset: Preset) -> Option<Changes> {
+        let list = open_levers(project, &preset, &Metrics::default());
+        list.into_iter().find(|l| l.group == "bottom").map(|l| l.changes)
+    }
+
+    fn below(layers: &str, gap: &str) -> String {
+        format!(r#"{{"enable_support": "1", "{BOTTOM_LAYERS}": {layers}, "{BOTTOM_GAP}": {gap}}}"#)
+    }
+
+    #[test]
+    fn the_bottom_interface_only_goes_if_a_gap_takes_its_place() {
+        let gap = |settings: &str, preset: Preset| {
+            let changes = no_bottom(&crate::project::sample::project(settings), preset)?;
+            assert!(changes.contains(&(BOTTOM_LAYERS.into(), "0".into())));
+            changes.iter().find(|c| c.0 == BOTTOM_GAP).map(|c| c.1.parse::<f64>().unwrap())
+        };
+        let (none, least) = (Preset::default(), crate::preset::LEAST_BOTTOM_GAP);
+        for (now, after) in [(0.0, least), (least - 0.01, least), (least, least), (least + 0.01, least + 0.01)] {
+            assert_eq!(gap(&below(r#""2""#, &format!(r#""{now}""#)), none), Some(after), "{now}");
+        }
+        assert_eq!(gap(&below(r#"["2"]"#, r#"["0", "0"]"#), none), Some(least), "written as a list");
+        assert_eq!(gap(&format!(r#"{{"enable_support": "1", "{BOTTOM_LAYERS}": "2"}}"#), none), Some(least), "the gap is missing");
+        assert_eq!(gap(&below(r#""0""#, r#""0""#), none), None, "there is no interface to take away");
+        assert_eq!(gap(&below(r#""2""#, r#""0""#).replace(r#"support": "1""#, r#"support": "0""#), none), None, "no supports");
+        // Someone who picked Z=0 wants no gap, so the interface has to stay.
+        assert_eq!(gap(&below(r#""2""#, r#""0""#), Preset { gap: Some(Gap::Zero), ..none }), None);
+        assert_eq!(gap(&below(r#""2""#, r#""0""#), Preset { gap: Some(Gap::Break), ..none }), Some(least));
+    }
+
+    /// A project with these support settings, whose part `fin` has values of its own.
+    fn with_fin(settings: &str, own: &[(&str, &str)]) -> Project {
+        let own: String = own.iter().map(|(k, v)| format!(r#"<metadata key="{k}" value="{v}"/>"#)).collect();
+        crate::project::sample::project_with(settings, &format!(r#"<metadata key="name" value="fin"/>{own}"#), &[])
+    }
+
+    #[test]
+    fn supports_keep_what_a_gap_would_miss() {
+        let settings = below(r#""2""#, r#""0""#);
+        for key in [BOTTOM_GAP, "layer_height"] {
+            let offered = no_bottom(&with_fin(&settings, &[(key, "0")]), Preset::default()).is_some();
+            assert_eq!(offered, key != BOTTOM_GAP, "{key}");
+        }
+        let seen = Metrics { special_g: 1.0, ..Default::default() };
+        for (key, offered) in [(TOP_GAP, false), (BOTTOM_GAP, false), ("wall_loops", true)] {
+            let list = levers(&with_fin(SUPPORTED, &[(key, "0")]), &seen);
+            assert_eq!(list.iter().any(|l| l.group == "interface"), offered, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_gap_is_a_full_layer_when_layers_are_thicker_than_tested() {
+        use crate::preset::{LEAST_BOTTOM_GAP, TESTED_LAYER};
+        for (layer, gap) in [(TESTED_LAYER, LEAST_BOTTOM_GAP), (0.42, 0.42)] {
+            let settings = below(r#""2""#, r#""0""#).replace('{', &format!(r#"{{"layer_height": "{layer}", "#));
+            let changes = no_bottom(&crate::project::sample::project(&settings), Preset::default()).unwrap();
+            assert!(changes.contains(&(BOTTOM_GAP.into(), gap.to_string())), "{layer}: {changes:?}");
+        }
+    }
+
+    #[test]
+    fn supports_that_may_fuse_below_are_pointed_out_for_what_is_sliced() {
+        let notes = |project: &Project, changes: &[(&str, &str)], support: Option<Changes>| {
+            let changes = changes.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let support = support.map(|c| (1, c)).into_iter().collect();
+            bottom_notes(&Choice { changes, support, ..measured("a", 100.0).choice("a", "") }, project, &[1])
+        };
+        let warns = |project: &Project, changes: &[(&str, &str)]| !notes(project, changes, None).is_empty();
+        let (safe, touching) = (below(r#""2""#, r#""0""#), below(r#""0""#, r#"["0", "0"]"#));
+        let plain = with_fin(&safe, &[]);
+        assert!(!warns(&plain, &[]) && warns(&with_fin(&touching, &[]), &[]), "already so in the project");
+        assert!(notes(&plain, &[(BOTTOM_LAYERS, "0")], None)[0].contains("stand on fin have"), "as older versions offered");
+        assert!(!warns(&plain, &[(BOTTOM_LAYERS, "0"), (BOTTOM_GAP, "0.2")]));
+        assert!(!warns(&with_fin(&below(r#""2""#, r#""0.2""#), &[]), &[(BOTTOM_LAYERS, "0")]), "the project has the gap");
+        assert!(notes(&plain, &[(BOTTOM_LAYERS, "0")], Some(own_filament())).is_empty(), "the gap is on the parts of this plate");
+        // What a part has of its own comes before the project and the option.
+        assert!(warns(&with_fin(&safe, &[(BOTTOM_LAYERS, "0")]), &[]));
+        assert!(warns(&with_fin(&touching, &[(BOTTOM_GAP, "0")]), &[(BOTTOM_GAP, "0.2")]));
+        assert!(!warns(&with_fin(&touching, &[(BOTTOM_GAP, "0.2")]), &[]));
+        assert!(!warns(&with_fin(&touching, &[("enable_support", "0")]), &[]));
+        assert!(notes(&crate::project::sample::project(&touching), &[], None)[0].contains("stand on a part have"), "no name");
+        let choice = measured("a", 100.0).choice("a", "");
+        assert!(bottom_notes(&choice, &with_fin(&touching, &[]), &[2]).is_empty(), "another plate");
     }
 
     #[test]

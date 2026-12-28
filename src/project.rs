@@ -54,6 +54,22 @@ pub struct Filament {
     pub support: bool,
 }
 
+impl Plate {
+    /// The id and name of each part on this plate.
+    pub fn parts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.instances.iter().zip(&self.objects).map(|((id, _), name)| (id.as_str(), name.as_str()))
+    }
+}
+
+#[derive(Clone)]
+struct OwnSetting {
+    /// The part's id, because names can repeat.
+    object: String,
+    name: String,
+    key: String,
+    value: String,
+}
+
 #[derive(Clone)]
 pub struct Project {
     pub path: PathBuf,
@@ -61,8 +77,8 @@ pub struct Project {
     settings: Value,
     /// Modifiers and similar helpers that are not printed.
     helpers: HashSet<(String, String)>,
-    /// (part name, setting) for each setting that a part has a value of its own for.
-    own_settings: Vec<(String, String)>,
+    /// Each setting that a part has a value of its own for.
+    own_settings: Vec<OwnSetting>,
     /// Whether some layer heights differ along a part.
     pub layers_vary: bool,
 }
@@ -135,7 +151,11 @@ impl Project {
             .children()
             .filter(|n| n.has_tag_name("object"))
             .flat_map(|o| o.children().filter(|n| n.has_tag_name("metadata")).map(move |m| (o, m)))
-            .filter_map(|(o, m)| Some((meta(o, "name"), m.attribute("key")?.to_string())))
+            .filter_map(|(o, m)| {
+                let text = |name| m.attribute(name).unwrap_or("").to_string();
+                let object = o.attribute("id").unwrap_or("").to_string();
+                Some(OwnSetting { object, name: meta(o, "name"), key: m.attribute("key")?.into(), value: text("value") })
+            })
             .collect();
         let layers_vary = LAYER_FILES.iter().any(|f| read(&mut zip, f).is_some_and(|d| !d.trim_ascii().is_empty()));
         Ok(Self { path: path.to_path_buf(), plates, settings, helpers, own_settings, layers_vary })
@@ -143,7 +163,12 @@ impl Project {
 
     /// The parts that have their own value for a setting, so a change for the whole project misses them.
     pub fn parts_with_own(&self, key: &str) -> Vec<&str> {
-        self.own_settings.iter().filter(|s| s.1 == key).map(|s| s.0.as_str()).collect()
+        self.own_settings.iter().filter(|s| s.key == key).map(|s| s.name.as_str()).collect()
+    }
+
+    /// A part's own value for a setting. The part is given by its id, as in `Plate::parts`.
+    pub fn own_setting(&self, object: &str, key: &str) -> Option<&str> {
+        self.own_settings.iter().find(|s| s.object == object && s.key == key).map(|s| s.value.as_str())
     }
 
     /// The parts on a plate with their meshes, in the order the slicer handles them.

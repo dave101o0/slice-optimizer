@@ -12,7 +12,9 @@ trusted, and most of the open work depends on it.
       minutes before. Update or roll back the driver, and save other work before a long run
 - [ ] Say which filament was in toolhead 4 for the failed print. The project expects matte yellow and the photo shows
       translucent white. If it was the support filament, that alone could explain the failure, and the hold scale has to
-      be set again
+      be set again. On 2026-12-26 the user saw `headv6.gcode` print the whole
+      model with head 2, though the file is right. So the failed print may have had the same swap: check which head each filament
+      is matched to when a print is started
 - [ ] Open `prints/200头-plate1-balanced.gcode` in Orca and look it over. Plates 2 and 4 are there too. Or make it yourself:
       open `200头.3mf` in the app, press **Try rotations**, then **Make options for this rotation**. Runs from before 0.4 don't have the hold check
 - [ ] Load the yellow in toolhead 4, clean the bed, print it, and watch the first centimetre
@@ -30,8 +32,12 @@ trusted, and most of the open work depends on it.
 - [ ] Decide whether `samples/failed-plate1.zip` goes on the public GitHub repository. It contains Creality's model
       (CC BY-NC). Until then it is only on this computer, and Git ignores it
 
+- [ ] Print `prints/200身-plate1-snug-fast.gcode` and say how the undersides look and how the supports come off, also where they stand
+      on the part. Snug supports haven't been printed yet. `200身-plate1-upright-snug.gcode` is the slower one, with an interface there too
+
 ## Done
 
+- [x] Never take the bottom interface away without a gap under the supports, and warn about older options that did
 - [x] Find the cause of the first crash: *No sparse layers*
 - [x] Scripts that stop Orca exporting a collision or wasted support filament
 - [x] App in Rust: several plates, 3D previews with the interface layers, past runs that can be sliced again
@@ -50,10 +56,22 @@ trusted, and most of the open work depends on it.
 - [x] Pick one axis to turn around, slice every 15° around it, and put the 5 best on top
 - [x] Pick several axes at once, slice every 15° around each on its own, and put the 5 best of them all on top
 - [x] Warn when a part stands on supports alone, and don't call it sturdy
+- [x] Say so when support ironing is on but Orca left it out
+- [x] Mark parts that start on a thin edge as standing on supports only, and rank them after every rotation with a real foot
+- [x] Count ironed supports as support, not as part of the model
 - [x] **Options** tab: pick the support interface filament, Z=0 or a gap, and the layer height for a whole run
 
 ## Next
 
+- [ ] Measure support laid straight on the part in the sliced file, and warn about it. The app now keeps a gap by its settings, which can't
+      show a gap that the slicer rounds away. A script on a 0.4 mm grid found 117 mm² against 0 to 2 mm² with a gap
+- [ ] Point out filament settings that cause swaps by themselves. `200身.3mf` sets walls, infill and prime tower to filament 4, while plate 1 is
+      filament 1. That takes 602 swaps and 7h31m, against 202 and 6h10m with all of them on filament 1. The app says nothing about it
+- [ ] Try the **Snug** support style as a setting when making options. On `UG06_C-22` it was 8 minutes quicker than Slim, and it is ironed.
+      It was measured on one part, and one of the slices failed in Orca
+- [ ] Options for a plate where every rotation stands on an edge: put a wedge of support filament under it. Done by hand for `UG06_C-22`
+      (`prints/200身-plate1-wedge.3mf`). The export check reports such a wedge as support filament in the wrong place
+- [ ] A test for `scripts/`. They have none, so the change for ironed supports was only checked on four sliced files
 - [ ] **Fix first:** plate 3's helmet stands on supports alone. Since 0.7 that gives a warning, but it is still picked. Careful and Balanced turn it to a
       position with 2 mm² of its own on the bed, because support contact lifts its hold to 1.6. `shakiness` prefers a real
       foot, but too weakly to change the pick. A position on its side with a hold of about 3.5 was among those sliced.

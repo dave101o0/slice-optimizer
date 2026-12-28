@@ -127,6 +127,8 @@ impl Pictures {
 pub struct App {
     tab: Tab,
     project: Option<Project>,
+    /// The copy of the project that the shown run was made with.
+    tested: Option<Project>,
     selected: BTreeSet<u32>,
     plate_icons: BTreeMap<u32, TextureHandle>,
     orca: Option<PathBuf>,
@@ -172,6 +174,7 @@ impl App {
         Self {
             tab: if !runs.is_empty() { Tab::Runs } else { Tab::Plates },
             project: None,
+            tested: None,
             selected: BTreeSet::new(),
             plate_icons: BTreeMap::new(),
             orca,
@@ -201,6 +204,7 @@ impl App {
 
     fn clear_results(&mut self) {
         self.run = None;
+        self.tested = None;
         self.view = None;
         self.preview_plate = 0;
         self.choice = BASE.into();
@@ -257,6 +261,15 @@ impl App {
         self.message = note.map(|n| (WARN, n.to_string()));
         self.show_first_plate(&run.info.report);
         self.preset = run.info.report.preset;
+        self.set_run(run);
+    }
+
+    /// Show this run, with the project it was made with.
+    fn set_run(&mut self, run: Run) {
+        let copy = run.project_copy();
+        if self.tested.as_ref().is_none_or(|p| p.path != copy) {
+            self.tested = Project::load(&copy).ok();
+        }
         self.run = Some(run);
     }
 
@@ -337,16 +350,19 @@ impl App {
 
     fn poll(&mut self) {
         let Some(busy) = &mut self.busy else { return };
-        let mut finished = None;
+        let (mut finished, mut updated) = (None, None);
         for event in busy.events.try_iter() {
             match event {
                 Event::Progress { done, total, text } => (busy.done, busy.total, busy.text) = (done, total, text),
-                Event::Update(run) => self.run = Some(*run),
+                Event::Update(run) => updated = Some(*run),
                 Event::Finished(result) => finished = Some(result),
             }
         }
-        let Some(result) = finished else { return };
         let job = busy.job.clone();
+        if let Some(run) = updated {
+            self.set_run(run);
+        }
+        let Some(result) = finished else { return };
         self.busy = None;
         match result {
             Ok(text) => {
@@ -1033,6 +1049,13 @@ impl App {
             for text in engine::support_notes(choice) {
                 ui.colored_label(WARN, text);
             }
+            let plates: Vec<u32> = choice.results.keys().copied().collect();
+            for text in self.tested.iter().flat_map(|p| engine::bottom_notes(choice, p, &plates)) {
+                ui.colored_label(BAD, text);
+            }
+            for text in engine::ironing_notes(choice) {
+                ui.colored_label(WARN, text);
+            }
             for text in report.preset_notes.iter().filter(|_| choice.id != BASE) {
                 ui.colored_label(WARN, text);
             }
@@ -1703,6 +1726,46 @@ mod tests {
         assert!(!plain.texts.iter().any(|t| t.0.starts_with("Rotations tried")), "older runs have none");
     }
 
+    #[test]
+    fn supports_that_may_fuse_below_show_for_the_run_that_was_tested() {
+        let mut s = screen_with_rotations();
+        let shown = |s: &mut Screen| {
+            s.frame(vec![]);
+            s.frame(vec![]);
+            s.texts.iter().any(|t| t.0.starts_with("Plate 1: supports that stand on"))
+        };
+        s.app.choice = BASE.into();
+        assert!(!shown(&mut s), "the run's copy of the project cannot be read");
+        // A run from before this was checked: nothing about it is stored, only the project.
+        let mut run = s.app.run.clone().unwrap();
+        let bare = r#"{"enable_support": "1", "support_interface_bottom_layers": "0", "support_bottom_z_distance": "0"}"#;
+        let file = crate::project::sample::write(&run.folder, bare, "", &[]);
+        std::fs::rename(file, run.project_copy()).unwrap();
+        s.app.tested = None;
+        s.app.set_run(run.clone());
+        assert!(shown(&mut s), "{:?}", s.texts);
+        let gap = vec![(crate::preset::BOTTOM_GAP.to_string(), "0.2".to_string())];
+        run.info.report.choices[0].changes = gap;
+        s.app.set_run(run);
+        assert!(!shown(&mut s), "this option leaves a gap");
+        s.app.clear_results();
+        assert!(s.app.tested.is_none());
+    }
+
+    #[test]
+    fn ironing_that_was_left_out_shows_with_what_was_sliced() {
+        let mut s = screen_with_rotations();
+        let shown = |s: &Screen| s.texts.iter().any(|t| t.0.starts_with("Plate 1: support ironing is on"));
+        assert!(!shown(&s));
+        for choice in &mut s.app.run.as_mut().unwrap().info.report.choices {
+            choice.results.get_mut(&1).unwrap().as_mut().unwrap().not_ironed = true;
+        }
+        s.app.choice = BASE.into();
+        s.frame(vec![]);
+        s.frame(vec![]);
+        assert!(shown(&s), "{:?}", s.texts);
+    }
+
     const SHAKY_TILE: &str = "X 270\u{b0} Y 0\u{b0} Z 0\u{b0}";
 
     /// Stores options for a rotation of plate 1, as the engine does.
@@ -1949,6 +2012,8 @@ mod tests {
         let stilts = Metrics { hold: vec![Hold { score: 1.2, foot: 3.0, own: Some(0.1), ..Default::default() }], ..Default::default() };
         assert_eq!(text(&stilts), "hold 1.20, on supports only");
         assert_eq!(problems(&stilts).0, "stands on supports only");
+        let edge = Metrics { hold: vec![Hold { score: 9.84, foot: 14.1, own: Some(0.012), ..Default::default() }], ..Default::default() };
+        assert_eq!(text(&edge), "hold 9.84, on supports only");
         assert_eq!(text(&m(1.0)), "hold 1.00");
         assert_eq!(text(&m(0.99)), "hold 0.99, may come loose");
         assert_eq!(text(&m(0.999)), "hold 0.99, may come loose");
