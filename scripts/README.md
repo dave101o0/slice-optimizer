@@ -36,6 +36,14 @@ The exit code is 0 if the file passes. Options:
 - `--max-purge G`: grams of support filament that may be purged before it asks.
 - `--support-tool N`: the toolhead with support filament (1-4), if it is not detected.
 
+## Test the checks
+
+From the repository's main folder:
+
+    py -3 -B -m unittest discover -s scripts
+
+The tests use made-up G-code. They don't start the slicer or open a window.
+
 ## What causes the collision
 
 **No sparse layers** (`wipe_tower_no_sparse_layers`) in the prime tower settings lets the
