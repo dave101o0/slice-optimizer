@@ -186,3 +186,13 @@ This answers whether to commit the last fixes and merge the branch once the last
   `orca-optimizer-old.exe`, because two windows of it were still open.
 
 **Open:** none of this has been printed. The next step is to print `prints/200身-plate1-snug-fast.gcode`.
+
+## 9. Close the old windows
+
+> close the two old windows and delete the old exe
+
+**Done:** both old windows are closed and `orca-optimizer-old.exe` is deleted. The new version stays open.
+
+> delete the 0.8.0 exe too and commit the note
+
+**Done:** `orca-optimizer-0.8.0.exe` is deleted, so only the new version is left. This note is committed on `main`, not pushed.
