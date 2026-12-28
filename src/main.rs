@@ -5,6 +5,7 @@ mod app;
 mod engine;
 mod gcode;
 mod hold;
+mod notes;
 mod orient;
 mod preset;
 mod preview;

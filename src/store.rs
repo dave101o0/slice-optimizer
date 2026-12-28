@@ -38,12 +38,7 @@ impl Run {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        // Written beside the final name first, so a crash cannot leave half a file.
-        let part = self.folder.join("run.json.part");
-        let file = std::fs::File::create(&part)?;
-        serde_json::to_writer(&file, &self.info)?;
-        file.sync_all()?;
-        std::fs::rename(part, self.folder.join("run.json"))
+        write_whole(&self.folder.join("run.json"), &self.info)
     }
 
     pub fn size(&self) -> u64 {
@@ -55,6 +50,16 @@ impl Run {
     pub fn delete(&self) -> std::io::Result<()> {
         std::fs::remove_dir_all(&self.folder)
     }
+}
+
+/// Writes a value as JSON beside the final name first, so a crash cannot leave half a file.
+pub fn write_whole(file: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let mut part = file.as_os_str().to_owned();
+    part.push(".part");
+    let written = std::fs::File::create(&part)?;
+    serde_json::to_writer(&written, value)?;
+    written.sync_all()?;
+    std::fs::rename(part, file)
 }
 
 pub fn preview_path(folder: &Path, key: &str) -> PathBuf {

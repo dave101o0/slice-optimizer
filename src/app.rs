@@ -13,6 +13,7 @@ use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
 use crate::engine::{self, Choice, Event, Options, Outcome, Report, Risk, Trial, BASE};
 use crate::gcode::Metrics;
 use crate::hold::SHAKY;
+use crate::notes::{self, About, Notes, Print, Went};
 use crate::orient::{Axis, Source, Turning, AXIS_STEP, AXIS_TURNS};
 use crate::preset::{self, Gap, Preset};
 use crate::preview::{self, Camera, Preview, Show};
@@ -29,6 +30,11 @@ const PINNED_SHARE: f32 = 0.34;
 const PINNED_HEIGHT: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 /// Room for warnings above the buttons before they scroll. About four lines.
 const NOTES_HEIGHT: f32 = 76.0;
+/// Size of the window a print is noted in. Small enough for the smallest app window, 900 by 600.
+const NOTE_WIDTH: f32 = 380.0;
+/// Earlier notes and a long text scroll beyond these, so that the buttons stay on screen.
+const EARLIER_HEIGHT: f32 = 180.0;
+const TEXT_HEIGHT: f32 = 90.0;
 
 pub fn duration(seconds: f64) -> String {
     let minutes = (seconds / 60.0).round() as i64;
@@ -87,6 +93,65 @@ enum Tab {
 
 type View = (PathBuf, Camera, Show, [usize; 2]);
 
+type NoteCache = HashMap<PathBuf, Result<Notes, String>>;
+
+/// A note being written. It remembers what it is about, so work that finishes meanwhile cannot move it.
+struct Editor {
+    folder: PathBuf,
+    about: About,
+    /// The note being changed. None writes a new one.
+    changing: Option<Print>,
+    went: Option<Went>,
+    text: String,
+    /// The note to remove, once the user confirms.
+    removing: Option<Print>,
+    error: Option<String>,
+}
+
+/// What the user asked for in that window.
+enum Step {
+    Save,
+    Change(Print),
+    Remove(Print),
+    Close,
+}
+
+impl Editor {
+    fn new(folder: PathBuf, about: About) -> Self {
+        Self { folder, about, changing: None, went: None, text: String::new(), removing: None, error: None }
+    }
+
+    /// Whether nothing typed or picked would be lost by leaving the form.
+    fn untouched(&self) -> bool {
+        match &self.changing {
+            None => self.went.is_none() && self.text.trim().is_empty(),
+            Some(old) => self.went == Some(old.went) && self.text == old.text,
+        }
+    }
+
+    fn change(&mut self, old: Print) {
+        (self.went, self.text, self.changing) = (Some(old.went), old.text.clone(), Some(old));
+        (self.removing, self.error) = (None, None);
+    }
+
+    fn removed(&mut self, note: &Print) {
+        if self.changing.as_ref().is_some_and(|c| c.same(note)) {
+            (self.went, self.text, self.changing) = (None, String::new(), None);
+        }
+        (self.removing, self.error) = (None, None);
+    }
+
+    /// The note to store, once it is known how the print went. A changed note keeps its date, and
+    /// what was predicted when it was first written.
+    fn print(&self, now: String) -> Option<Print> {
+        let (went, text) = (self.went?, self.text.trim_end().to_string());
+        Some(match &self.changing {
+            Some(old) => Print { went, text, ..old.clone() },
+            None => Print { made: now, went, text, about: self.about.clone() },
+        })
+    }
+}
+
 /// Loaded previews and the pictures drawn from them.
 #[derive(Default)]
 struct Pictures {
@@ -142,6 +207,10 @@ pub struct App {
     run: Option<Run>,
     runs: Vec<Run>,
     run_icons: HashMap<PathBuf, Option<TextureHandle>>,
+    /// Each run's notes, read when first shown.
+    noted: NoteCache,
+    /// The note being written, while its window is open.
+    editor: Option<Editor>,
     confirm_delete: Option<PathBuf>,
     /// None shows all plates together.
     view: Option<u32>,
@@ -185,6 +254,8 @@ impl App {
             run: None,
             runs,
             run_icons: HashMap::new(),
+            noted: NoteCache::new(),
+            editor: None,
             confirm_delete: None,
             view: None,
             preview_plate: 0,
@@ -211,6 +282,7 @@ impl App {
         self.picks.clear();
         self.pictures = Pictures::default();
         self.saved.clear();
+        self.noted.clear(); // read again, so that a file repaired by hand is seen
         self.message = None;
     }
 
@@ -649,6 +721,11 @@ impl App {
                             if !gains.is_empty() {
                                 small(ui, gains);
                             }
+                            if let Some((line, color)) = noted_line(read(&mut self.noted, &run.folder)) {
+                                let line = RichText::new(line).small();
+                                let line = color.map_or_else(|| line.clone().weak(), |c| line.clone().color(c));
+                                ui.add(egui::Label::new(line).truncate().selectable(false));
+                            }
                         });
                     });
                 });
@@ -658,9 +735,9 @@ impl App {
                 }
                 area.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open this run");
                 if current && idle {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if self.confirm_delete.as_ref() == Some(&run.folder) {
-                            ui.weak("Delete this run?");
+                            ui.weak(delete_question(read(&mut self.noted, &run.folder)));
                             if ui.small_button("Delete").clicked() {
                                 delete = Some(run.clone());
                             }
@@ -716,6 +793,7 @@ impl App {
             }
             return;
         };
+        read(&mut self.noted, &run.folder);
         let report = &run.info.report;
         let Some(base) = report.base() else { return };
         for (plate, reason) in &report.skipped {
@@ -797,10 +875,14 @@ impl App {
         let list: Vec<&Choice> = report.base().into_iter().chain(suggestions(report, made)).collect();
         if let Some(options) = made {
             let name = if options.rotation == BASE { "the plate as placed now" } else { report.choice(&options.rotation).map_or("", |c| &c.name) };
-            ui.label(RichText::new(match list.len() {
+            let title = match list.len() {
                 1 => format!("Nothing tested was a worthwhile improvement for {name}."),
                 _ => format!("Options for {name}"),
-            }).small().weak());
+            };
+            ui.label(match self.loose_mark(run, &options.rotation, Some(self.preview_plate)) {
+                Some(mark) => RichText::new(format!("{title}, which {mark}")).small().color(BAD),
+                None => RichText::new(title).small().weak(),
+            });
         }
         if list.len() < 2 {
             return;
@@ -818,6 +900,9 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let label = |ui: &mut egui::Ui, t: RichText| ui.add(egui::Label::new(t).selectable(false));
                     label(ui, RichText::new(if choice.id == BASE { "Current" } else { &choice.name }).strong());
+                    if let Some(mark) = self.loose_mark(run, &choice.id, self.plate_shown(report)) {
+                        label(ui, RichText::new(mark).small().strong().color(BAD));
+                    }
                     let Some(Ok(m)) = self.pick(report, choice) else { return };
                     ui.horizontal(|ui| {
                         label(ui, RichText::new(duration(m.seconds)).size(18.0));
@@ -895,6 +980,9 @@ impl App {
                 _ => {
                     label(ui, RichText::new("could not be sliced").small().color(BAD));
                 }
+            }
+            if let Some(mark) = self.loose_mark(run, &choice.id, Some(plate)) {
+                label(ui, RichText::new(mark).small().strong().color(BAD));
             }
         }).response;
         let area = ui.interact(response.rect, ui.id().with(("tile", &choice.id)), Sense::click());
@@ -990,6 +1078,10 @@ impl App {
                     egui::FontId::proportional(14.0), ui.visuals().strong_text_color());
                 painter.text(area.rect.right_top() + egui::vec2(-8.0, 8.0), egui::Align2::RIGHT_TOP, facts,
                     egui::FontId::proportional(12.0), ui.visuals().text_color());
+                if let Some(mark) = self.loose_mark(run, &c.id, Some(self.preview_plate)) {
+                    painter.text(area.rect.left_top() + egui::vec2(8.0, 24.0), egui::Align2::LEFT_TOP, mark,
+                        egui::FontId::proportional(14.0), BAD);
+                }
                 if area.dragged() {
                     let d = area.drag_delta();
                     self.camera.yaw = (self.camera.yaw - d.x * 0.5).rem_euclid(360.0);
@@ -1045,6 +1137,14 @@ impl App {
     fn notes(&mut self, ui: &mut egui::Ui, run: &Run, base: &Choice, choice: &Choice) {
         let report = &run.info.report;
         egui::ScrollArea::vertical().id_salt("notes").max_height(NOTES_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+            // First, so that what really happened is not scrolled out of sight by what was predicted.
+            match self.noted.get(&run.folder) {
+                Some(Ok(notes)) => print_lines(ui, notes, self.plate_shown(report), &choice.id),
+                Some(Err(e)) => {
+                    ui.colored_label(WARN, e);
+                }
+                None => {}
+            }
             for (worse, text) in engine::hold_notes(choice, base) {
                 ui.colored_label(if worse { BAD } else { WARN }, text);
             }
@@ -1132,7 +1232,83 @@ impl App {
             {
                 self.save_gcode(run, choice);
             }
+            self.note_button(ui, run, choice);
         });
+    }
+
+    /// Opens the window for noting how a print of this result went, on the plate shown.
+    fn note_button(&mut self, ui: &mut egui::Ui, run: &Run, choice: &Choice) {
+        let plate = self.preview_plate;
+        let stored = self.noted.get(&run.folder).and_then(|n| n.as_ref().ok());
+        let count = stored.map(|n| n.on(Some(plate), &choice.id).count());
+        // A run still being tested is removed if the test is stopped, and its notes with it.
+        let testing = self.busy.as_ref().is_some_and(|b| b.job == Job::Test);
+        let sliced = choice.results.get(&plate).is_some_and(|o| o.is_ok());
+        let text = match count {
+            None | Some(0) => "Note a print...".to_string(),
+            Some(n) => format!("Prints noted ({n})..."),
+        };
+        let why_not = if testing {
+            "Wait until the test has finished."
+        } else if count.is_none() {
+            "The notes of this run cannot be read."
+        } else {
+            "This could not be sliced, so there is nothing to note."
+        };
+        if ui.add_enabled(!testing && sliced && count.is_some(), egui::Button::new(text))
+            .on_hover_text("Write down how a print of this went. It is kept with this run.")
+            .on_disabled_hover_text(why_not)
+            .clicked()
+        {
+            let about = about(&run.info.report, self.tested.as_ref(), choice, plate);
+            self.editor = about.map(|a| Editor::new(run.folder.clone(), a));
+        }
+    }
+
+    /// Marks a result that came loose when it was printed, on this plate or on any.
+    fn loose_mark(&self, run: &Run, result: &str, plate: Option<u32>) -> Option<String> {
+        loose_mark(self.noted.get(&run.folder)?.as_ref().ok()?, result, plate)
+    }
+
+    fn note_window(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.editor.take() else { return };
+        let none = Notes::default();
+        let stored = read(&mut self.noted, &editor.folder).as_ref().unwrap_or(&none);
+        let step = editor_window(ctx, &mut editor, stored);
+        self.editor = match step {
+            Some(step) => self.take_step(editor, step),
+            None => Some(editor),
+        };
+    }
+
+    /// Does what was asked for. Gives the editor back if its window stays open.
+    fn take_step(&mut self, mut editor: Editor, step: Step) -> Option<Editor> {
+        let stored = match &step {
+            Step::Close => return None,
+            Step::Change(old) => {
+                editor.change(old.clone());
+                return Some(editor);
+            }
+            Step::Save => {
+                let now = chrono::Local::now().format("%b %-d, %Y  %H:%M").to_string();
+                let Some(note) = editor.print(now) else { return Some(editor) };
+                self.store_note(&editor.folder, editor.changing.as_ref(), Some(&note))
+            }
+            Step::Remove(old) => self.store_note(&editor.folder, Some(old), None),
+        };
+        match (stored, step) {
+            (Ok(()), Step::Remove(old)) => editor.removed(&old),
+            (Ok(()), _) => return None,
+            // The window stays, with what was typed.
+            (Err(e), _) => editor.error = Some(e),
+        }
+        Some(editor)
+    }
+
+    fn store_note(&mut self, folder: &Path, old: Option<&Print>, new: Option<&Print>) -> Result<(), String> {
+        let stored = notes::replace(folder, old, new)?;
+        self.noted.insert(folder.to_path_buf(), Ok(stored));
+        Ok(())
     }
 
     /// Makes the options for a rotation. Not shown for options, or for a rotation that has them.
@@ -1201,7 +1377,13 @@ impl App {
                         continue;
                     }
                     let Some(outcome) = self.pick(report, choice) else { continue };
-                    if ui.selectable_label(self.choice == choice.id, &choice.name).clicked() {
+                    let plate = self.plate_shown(report);
+                    let loose = self.run.as_ref().and_then(|r| self.loose_mark(r, &choice.id, plate));
+                    let name = match loose {
+                        Some(_) => RichText::new(format!("{} (came loose)", choice.name)).color(BAD),
+                        None => RichText::new(&choice.name),
+                    };
+                    if ui.selectable_label(self.choice == choice.id, name).clicked() {
                         self.choice = choice.id.clone();
                     }
                     match outcome {
@@ -1286,6 +1468,7 @@ impl App {
             });
         }
         egui::CentralPanel::default().show(ctx, |ui| self.results(ui));
+        self.note_window(ctx);
     }
 }
 
@@ -1344,10 +1527,177 @@ fn file_name(run: &Run, choice: &Choice) -> String {
     format!("{}{plate}-{}.3mf", run.name(), choice.name.to_lowercase().replace([' ', '(', ')'], "-"))
 }
 
-/// What is wrong with an option, in a few words, worst first.
-fn problems(m: &Metrics) -> (String, Color32) {
+fn read<'a>(noted: &'a mut NoteCache, folder: &Path) -> &'a Result<Notes, String> {
+    noted.entry(folder.to_path_buf()).or_insert_with(|| notes::load(folder))
+}
+
+/// What the list of runs says about a run's notes, and the color if it is worth one.
+fn noted_line(notes: &Result<Notes, String>) -> Option<(String, Option<Color32>)> {
+    let Ok(notes) = notes else { return Some(("notes cannot be read".into(), Some(WARN))) };
+    let loose = notes.prints().filter(|p| p.went == Went::Loose).count();
+    let all = match notes.len() {
+        0 => return None,
+        1 => "1 print noted".to_string(),
+        n => format!("{n} prints noted"),
+    };
+    Some(match loose {
+        0 => (all, None),
+        n => (format!("{all}, {n} came loose"), Some(BAD)),
+    })
+}
+
+fn delete_question(notes: &Result<Notes, String>) -> String {
+    match notes.as_ref().map(Notes::len) {
+        Ok(0) => "Delete this run?".into(),
+        Ok(1) => "Delete this run and its note?".into(),
+        Ok(n) => format!("Delete this run and its {n} notes?"),
+        Err(_) => "Delete this run and its notes?".into(),
+    }
+}
+
+fn loose_mark(notes: &Notes, result: &str, plate: Option<u32>) -> Option<String> {
+    let loose = notes.on(plate, result).filter(|p| p.went == Went::Loose);
+    let plates: Vec<u32> = loose.map(|p| p.about.plate).collect::<BTreeSet<_>>().into_iter().collect();
+    match (plates.is_empty(), plate) {
+        (true, _) => None,
+        (false, Some(_)) => Some("came loose when printed".into()),
+        (false, None) => Some(format!("{} came loose when printed", plate_list(&plates))),
+    }
+}
+
+fn went_color(went: Went) -> Color32 {
+    match went {
+        Went::Well => GOOD,
+        Went::Loose => BAD,
+        Went::Flawed | Went::Failed => WARN,
+    }
+}
+
+/// One line for each print of a result: those that came loose first, then the newest.
+fn print_lines(ui: &mut egui::Ui, notes: &Notes, plate: Option<u32>, result: &str) {
+    let mut prints: Vec<&Print> = notes.on(plate, result).rev().collect();
+    prints.sort_by_key(|p| p.went != Went::Loose);
+    for p in prints {
+        let which = if plate.is_none() { format!("Plate {}. ", p.about.plate) } else { String::new() };
+        let said = p.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = if said.is_empty() { said } else { format!(": {said}") };
+        let line = format!("{which}{}, noted {}{said}", p.went.label(), p.made);
+        // A line cut short shows all of itself on hover.
+        ui.add(egui::Label::new(RichText::new(line).color(went_color(p.went))).truncate());
+    }
+    if notes.unreadable() > 0 {
+        ui.colored_label(WARN, format!("{} of this run's notes cannot be read. They are kept in the file as they are.", notes.unreadable()));
+    }
+}
+
+/// What was printed and what the app predicted for it, to keep with a note. None if it was not sliced.
+fn about(report: &Report, tested: Option<&Project>, choice: &Choice, plate: u32) -> Option<About> {
+    let m = choice.results.get(&plate)?.as_ref().ok()?;
+    let mut warnings = faults(m);
+    if m.air.is_none() {
+        warnings.push("not checked for parts over air".into());
+    }
+    if m.not_ironed {
+        warnings.push("support ironing left out".into());
+    }
+    match tested {
+        None => warnings.push("not checked whether supports may fuse".into()),
+        Some(p) if !engine::bottom_notes(&choice.changes, &choice.support, p, &[plate]).is_empty() => {
+            warnings.push("supports may fuse to the part".into());
+        }
+        Some(_) => {}
+    }
+    if choice.id != BASE {
+        warnings.extend(report.preset_notes.iter().cloned());
+    }
+    Some(About { plate, result: choice.id.clone(), name: choice.name.clone(), hold: m.hold.clone(), warnings })
+}
+
+/// The window a print is noted in. Gives what the user asked for.
+fn editor_window(ctx: &egui::Context, editor: &mut Editor, notes: &Notes) -> Option<Step> {
+    let mut step = None;
+    let window = egui::Modal::new(egui::Id::new("print note")).show(ctx, |ui| {
+        ui.set_width(NOTE_WIDTH);
+        ui.heading("How did it print?");
+        ui.label(format!("Plate {}, {}", editor.about.plate, editor.about.name));
+        ui.add_space(6.0);
+        earlier_prints(ui, editor, notes, &mut step);
+        ui.strong(if editor.changing.is_some() { "Change this note" } else { "A new print" });
+        for went in Went::ALL {
+            let button = ui.radio_value(&mut editor.went, Some(went), went.label());
+            if went == Went::Flawed {
+                button.on_hover_text("Such as rough undersides, or supports that were hard to remove.");
+            }
+        }
+        egui::ScrollArea::vertical().id_salt("note text").max_height(TEXT_HEIGHT).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut editor.text).desired_rows(4).desired_width(f32::INFINITY)
+                .hint_text("What you saw. This can be left empty."));
+        });
+        ui.add(egui::Label::new(RichText::new("Kept with this run. It does not change any score or option.").small().weak()).wrap());
+        if let Some(error) = &editor.error {
+            ui.colored_label(BAD, error);
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(editor.went.is_some(), egui::Button::new("Save note"))
+                .on_disabled_hover_text("Pick how it went first.").clicked()
+            {
+                step = Some(Step::Save);
+            }
+            if ui.button("Cancel").clicked() {
+                step = Some(Step::Close);
+            }
+        });
+    });
+    // A click beside the window or Esc must not throw away what was typed.
+    if window.should_close() && editor.untouched() {
+        step = Some(Step::Close);
+    }
+    step
+}
+
+/// The notes already written on this result, each of which can be changed or removed.
+fn earlier_prints(ui: &mut egui::Ui, editor: &mut Editor, notes: &Notes, step: &mut Option<Step>) {
+    let about = &editor.about;
+    let prints: Vec<&Print> = notes.on(Some(about.plate), &about.result).rev().collect();
+    if prints.is_empty() {
+        return;
+    }
+    let untouched = editor.untouched();
+    egui::ScrollArea::vertical().id_salt("earlier prints").max_height(EARLIER_HEIGHT).show(ui, |ui| {
+        for p in prints {
+            ui.colored_label(went_color(p.went), format!("{}, noted {}", p.went.label(), p.made));
+            if !p.text.is_empty() {
+                ui.add(egui::Label::new(&p.text).wrap());
+            }
+            ui.horizontal(|ui| {
+                if editor.removing.as_ref().is_some_and(|r| r.same(p)) {
+                    ui.weak("Remove this note?");
+                    if ui.small_button("Remove").clicked() {
+                        *step = Some(Step::Remove(p.clone()));
+                    }
+                    if ui.small_button("Keep").clicked() {
+                        editor.removing = None;
+                    }
+                    return;
+                }
+                if ui.add_enabled(untouched, egui::Button::new("Change").small())
+                    .on_disabled_hover_text("Save or cancel what you typed first.").clicked()
+                {
+                    *step = Some(Step::Change(p.clone()));
+                }
+                if ui.small_button("Remove").clicked() {
+                    editor.removing = Some(p.clone());
+                }
+            });
+            ui.add_space(4.0);
+        }
+    });
+    ui.separator();
+}
+
+/// What is wrong with a result, in a few words each, worst first.
+fn faults(m: &Metrics) -> Vec<String> {
     let mut list: Vec<String> = m.warnings.iter().map(|w| w.text().to_string()).collect();
-    let color = if list.is_empty() { WARN } else { BAD };
     if m.loose().is_some() {
         list.push("may come loose".into());
     } else if m.on_supports().next().is_some() {
@@ -1356,7 +1706,12 @@ fn problems(m: &Metrics) -> (String, Color32) {
     if m.droops() {
         list.push(format!("{} over air", area(m.over_air())));
     }
-    (list.join(", "), color)
+    list
+}
+
+fn problems(m: &Metrics) -> (String, Color32) {
+    let color = if m.warnings.is_empty() { WARN } else { BAD };
+    (faults(m).join(", "), color)
 }
 
 /// What turning around two axes does, for the person choosing it.
@@ -2064,6 +2419,315 @@ mod tests {
         assert!(!folder.exists() && s.app.run.is_none());
     }
 
+    const HINT: &str = "What you saw. This can be left empty.";
+
+    fn folder(s: &Screen) -> PathBuf {
+        s.app.runs[0].folder.clone()
+    }
+
+    fn stored(s: &Screen) -> Vec<Print> {
+        notes::load(&folder(s)).unwrap().prints().cloned().collect()
+    }
+
+    /// The first note's "Change" button. The table behind the window has a column of that name.
+    fn click_change(s: &mut Screen) {
+        let window = s.texts.iter().position(|t| t.0 == "How did it print?").expect("no window");
+        let pos = s.texts[window..].iter().find(|t| t.0 == "Change").expect("no button").1.center();
+        s.click_at(pos);
+    }
+
+    /// Writes a note as another window of the app would, and draws it.
+    fn add_note(s: &mut Screen, plate: u32, result: &str, went: Went, text: &str) {
+        let about = About { plate, result: result.into(), ..Default::default() };
+        let note = Print { made: format!("day {text}"), went, text: text.into(), about };
+        notes::replace(&folder(s), None, Some(&note)).unwrap();
+        s.app.noted.clear();
+        s.frame(vec![]);
+        s.frame(vec![]);
+    }
+
+    fn typed(s: &mut Screen, text: &str) {
+        s.click(HINT);
+        s.frame(vec![Input::Text(text.into())]);
+        s.frame(vec![]);
+    }
+
+    fn shown(s: &Screen, start: &str) -> usize {
+        s.texts.iter().filter(|t| t.0.starts_with(start)).count()
+    }
+
+    const LOOSE: &str = "came loose when printed";
+
+    #[test]
+    fn a_print_is_noted_with_what_was_predicted() {
+        let mut s = screen();
+        s.click("helmet");
+        let hold = Hold { part: "helmet".into(), score: 1.4, foot: 14.1, height: 116.0, own: Some(0.01) };
+        let choice = &mut s.app.run.as_mut().unwrap().info.report.choices[1];
+        choice.results.get_mut(&1).unwrap().as_mut().unwrap().hold = vec![hold.clone()];
+        s.frame(vec![]);
+        assert_eq!(shown(&s, LOOSE) + shown(&s, "Came loose"), 0, "a run without the file has no notes");
+
+        s.click("Note a print...");
+        assert!(s.find("How did it print?").is_some() && s.find("Plate 1, Balanced").is_some(), "{:?}", s.texts);
+        s.click("Save note");
+        assert!(s.app.editor.is_some() && stored(&s).is_empty(), "how it went has to be picked");
+        s.click("Came loose from the bed");
+        typed(&mut s, "brim stayed\n头盔 did not");
+        s.click("Save note");
+        assert!(s.app.editor.is_none());
+
+        let notes = stored(&s);
+        assert_eq!(notes.len(), 1);
+        let (note, about) = (&notes[0], &notes[0].about);
+        assert_eq!((note.went, note.text.as_str()), (Went::Loose, "brim stayed\n头盔 did not"));
+        assert_eq!((about.plate, about.result.as_str(), about.name.as_str()), (1, "best", "Balanced"));
+        assert_eq!(about.hold, [hold]);
+        let predicted = ["stands on supports only", "not checked for parts over air", "not checked whether supports may fuse"];
+        assert_eq!(about.warnings, predicted);
+        assert!(!note.made.is_empty());
+
+        // All plates of an older run: the mark says which plate.
+        assert_eq!(s.app.plate_shown(&s.app.run.as_ref().unwrap().info.report), None);
+        assert!(s.find("plate 1 came loose when printed").is_some(), "{:?}", s.texts);
+        assert_eq!(shown(&s, "Plate 1. Came loose from the bed, noted "), 1);
+        assert!(s.find("1 print noted, 1 came loose").is_some() && s.find("Prints noted (1)...").is_some());
+
+        s.click("Plate 1");
+        assert!(s.find(LOOSE).is_some() && s.find("Balanced (came loose)").is_some(), "{:?}", s.texts);
+        let line = s.texts.iter().find(|t| t.0.starts_with("Came loose from the bed, noted ")).unwrap();
+        assert!(line.0.ends_with(": brim stayed 头盔 did not"), "one line: {}", line.0);
+
+        s.click("Plate 2");
+        assert_eq!(shown(&s, LOOSE) + shown(&s, "Came loose"), 0, "the same result on another plate did not: {:?}", s.texts);
+        assert!(s.find("Balanced (came loose)").is_none() && s.find("Note a print...").is_some());
+        assert!(s.find("1 print noted, 1 came loose").is_some(), "the list still says so");
+    }
+
+    #[test]
+    fn several_prints_can_be_changed_and_removed() {
+        let mut s = screen();
+        s.click("helmet");
+        s.click("Plate 1");
+        add_note(&mut s, 1, "best", Went::Loose, "first");
+        add_note(&mut s, 1, "best", Went::Well, "second");
+        add_note(&mut s, 2, "best", Went::Flawed, "other plate");
+        let at = |s: &Screen, start: &str| s.texts.iter().find(|t| t.0.starts_with(start)).unwrap().1.top();
+        assert!(at(&s, "Came loose from the bed, noted") < at(&s, "Went well, noted"), "what came loose is on top");
+        assert!(s.find("3 prints noted, 1 came loose").is_some() && s.find(LOOSE).is_some());
+
+        s.click("Prints noted (2)...");
+        assert!(s.find("other plate").is_none() && s.find("first").is_some() && s.find("second").is_some());
+        click_change(&mut s); // the newest is first
+        s.click("Stopped or failed for another reason");
+        s.click("Save note");
+        let notes = stored(&s);
+        assert_eq!((notes[1].went, notes[1].text.as_str(), notes[1].made.as_str()), (Went::Failed, "second", "day second"));
+        assert_eq!(notes.len(), 3);
+
+        s.click("Prints noted (2)...");
+        typed(&mut s, "typing");
+        click_change(&mut s);
+        assert!(s.app.editor.as_ref().unwrap().changing.is_none(), "it would replace what was typed");
+        s.click("Remove");
+        assert!(s.find("Remove this note?").is_some());
+        s.click("Keep");
+        assert_eq!((stored(&s).len(), s.find("Remove this note?")), (3, None));
+        s.click("Remove");
+        s.click("Remove"); // the question is on the first note
+        assert_eq!(stored(&s).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["first", "other plate"]);
+        assert_eq!(s.app.editor.as_ref().unwrap().text, "typing", "removing another note keeps it");
+        s.frame(vec![]); // the window has shrunk, and settles in the middle again
+        s.click("Cancel");
+        assert!(s.app.editor.is_none() && s.find("Prints noted (1)...").is_some());
+
+        // Removing the note being changed leaves an empty form.
+        s.click("Prints noted (1)...");
+        click_change(&mut s);
+        s.click("Remove");
+        s.click("Remove");
+        let editor = s.app.editor.as_ref().unwrap();
+        assert!(editor.changing.is_none() && editor.went.is_none() && editor.text.is_empty());
+        s.click("Cancel");
+        assert!(s.find("Note a print...").is_some() && s.find("1 print noted").is_some());
+        assert_eq!(shown(&s, LOOSE), 0, "the mark goes with the note");
+    }
+
+    #[test]
+    fn what_was_typed_is_not_thrown_away() {
+        let mut s = screen();
+        s.click("helmet");
+        let esc = |s: &mut Screen| {
+            let key = Input::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            s.frame(vec![key]);
+            s.frame(vec![]);
+        };
+        s.click("Note a print...");
+        esc(&mut s);
+        assert!(s.app.editor.is_none(), "nothing typed");
+
+        std::fs::create_dir(folder(&s).join("notes.json.part")).unwrap(); // so that saving fails
+        s.click("Note a print...");
+        s.click("Went well");
+        typed(&mut s, "clean");
+        esc(&mut s);
+        esc(&mut s);
+        s.click_at(pos2(5.0, 5.0));
+        assert_eq!(s.app.editor.as_ref().unwrap().text, "clean");
+        s.click("Save note");
+        assert!(shown(&s, "Cannot save the note") == 1 && s.find("clean").is_some(), "{:?}", s.texts);
+        assert!(stored(&s).is_empty() && s.find("1 print noted").is_none());
+        std::fs::remove_dir(folder(&s).join("notes.json.part")).unwrap();
+        s.click("Save note");
+        assert!(s.app.editor.is_none());
+        assert_eq!(stored(&s)[0].text, "clean");
+    }
+
+    #[test]
+    fn a_very_long_note_keeps_the_buttons_in_place() {
+        let mut s = screen();
+        s.click("helmet");
+        let before = s.find("Note a print...").unwrap();
+        let long = "长头盔 the brim stayed on the bed\n".repeat(400);
+        add_note(&mut s, 1, "best", Went::Loose, &long);
+        let button = s.find("Prints noted (1)...").unwrap();
+        assert!(button.y - before.y < NOTES_HEIGHT, "{before:?} {button:?}");
+        s.height = 600.0; // the smallest window
+        s.frame(vec![]);
+        s.click("Prints noted (1)...");
+        s.frame(vec![]);
+        for text in ["Save note", "Cancel"] {
+            assert!(s.find(text).is_some_and(|p| p.y < s.height), "{text}: {:?}", s.find(text));
+        }
+    }
+
+    #[test]
+    fn a_note_and_new_options_do_not_lose_each_other() {
+        let mut s = screen_with_rotations();
+        let dir = folder(&s); // finishing reads the list of runs again, from where the app keeps them
+        let job = Job::Options { plate: 1, rotation: "rotation1a-1".into() };
+        let mut worker = None;
+        let mut copy = s.app.run.clone().unwrap(); // what the work in the background was given
+        s.app.work(job, |_, events| worker = Some(events));
+        s.frame(vec![]);
+        s.click("Note a print...");
+        s.click("Came loose from the bed");
+
+        // The options are ready while the note is being written.
+        let id = "rotation1a-1-balanced";
+        let option = Choice { id: id.into(), name: "Balanced".into(), suggested: true, ..copy.info.report.trials[1].choice.clone() };
+        copy.info.report.options.push(Options { plate: 1, rotation: "rotation1a-1".into(), choices: vec![option] });
+        copy.save().unwrap();
+        let worker = worker.unwrap();
+        worker.send(Event::Update(Box::new(copy))).unwrap();
+        worker.send(Event::Finished(Ok(String::new()))).unwrap();
+        s.frame(vec![]);
+        s.frame(vec![]);
+        assert_eq!(s.app.choice, id, "the window moved on to the new options");
+
+        let run_json = dir.join("run.json");
+        let before = std::fs::read(&run_json).unwrap();
+        s.click("Save note");
+        let kept = || notes::load(&dir).unwrap();
+        assert_eq!(kept().prints().next().unwrap().about.result, "rotation1a-1", "the note is on what it was opened for");
+        assert_eq!(std::fs::read(&run_json).unwrap(), before, "saving a note does not touch the run");
+
+        // Making more options afterwards rewrites the run, and the note stays.
+        s.app.run.as_ref().unwrap().save().unwrap();
+        assert_eq!(kept().len(), 1);
+        let info: store::Info = serde_json::from_slice(&std::fs::read(&run_json).unwrap()).unwrap();
+        assert_eq!(info.report.options.len(), 1);
+    }
+
+    #[test]
+    fn a_loose_rotation_is_marked_wherever_it_shows() {
+        let mut s = screen_with_rotations();
+        add_note(&mut s, 1, "rotation0a-1", Went::Loose, "");
+        assert_eq!(shown(&s, LOOSE), 1, "its tile, while another rotation is selected: {:?}", s.texts);
+        s.click(SHAKY_TILE);
+        assert_eq!(shown(&s, LOOSE), 2, "the picture too");
+        assert_eq!(shown(&s, "Came loose from the bed, noted day "), 1);
+        add_options(&mut s, "rotation0a-1", &["Balanced"]);
+        s.frame(vec![]);
+        s.frame(vec![]);
+        assert!(s.find(&format!("Options for {SHAKY_TILE}, which came loose when printed")).is_some(), "{:?}", s.texts);
+        s.click("Balanced");
+        assert_eq!(shown(&s, "Came loose from the bed, noted day "), 0, "the option itself was not printed");
+
+        add_note(&mut s, 1, BASE, Went::Loose, "now");
+        s.click_card("Current");
+        assert!(shown(&s, LOOSE) >= 3, "card, picture and the tile as placed now: {:?}", s.texts);
+    }
+
+    #[test]
+    fn nothing_is_noted_on_what_was_not_printed() {
+        let mut s = screen_with_rotations();
+        s.app.work(Job::Test, |_, events| std::mem::forget(events));
+        s.frame(vec![]);
+        s.click("Note a print...");
+        assert!(s.app.editor.is_none(), "a stopped test removes its run");
+        s.app.busy = None;
+        let trial = &mut s.app.run.as_mut().unwrap().info.report.trials[1];
+        trial.choice.results.insert(1, Err("no".into()));
+        s.frame(vec![]);
+        s.click("Note a print...");
+        assert!(s.app.editor.is_none(), "it could not be sliced");
+    }
+
+    #[test]
+    fn damaged_notes_are_said_and_left_alone() {
+        let mut s = screen();
+        std::fs::write(notes::file(&folder(&s)), "[{").unwrap();
+        s.app.noted.clear();
+        s.frame(vec![]);
+        assert!(s.find("notes cannot be read").is_some(), "{:?}", s.texts);
+        s.click("helmet");
+        assert_eq!(shown(&s, "The notes of this run cannot be read"), 1, "{:?}", s.texts);
+        s.click("Note a print...");
+        assert!(s.app.editor.is_none());
+        let delete = s.texts.iter().find(|t| t.0.starts_with("Delete (")).unwrap().1.center();
+        s.click_at(delete);
+        assert!(s.find("Delete this run and its notes?").is_some());
+        assert_eq!(std::fs::read_to_string(notes::file(&folder(&s))).unwrap(), "[{");
+
+        std::fs::write(notes::file(&folder(&s)), r#"[{"went":"Melted"}]"#).unwrap();
+        s.app.noted.clear();
+        s.frame(vec![]);
+        s.frame(vec![]);
+        assert_eq!(shown(&s, "1 of this run's notes cannot be read"), 1, "{:?}", s.texts);
+        assert!(s.find("Note a print...").is_some() && s.find("1 print noted").is_some());
+    }
+
+    #[test]
+    fn a_note_on_a_result_that_is_gone_stays_out_of_the_way() {
+        let mut s = screen();
+        add_note(&mut s, 1, "gone", Went::Loose, "old");
+        add_note(&mut s, 7, "best", Went::Loose, "no such plate");
+        s.click("helmet");
+        s.click("Plate 1");
+        assert!(s.find("2 prints noted, 2 came loose").is_some());
+        assert_eq!(shown(&s, LOOSE), 0);
+        s.click("Note a print...");
+        s.click("Went well");
+        s.click("Save note");
+        assert_eq!(stored(&s).len(), 3);
+    }
+
+    #[test]
+    fn deleting_a_run_says_that_its_notes_go_too() {
+        let mut s = screen();
+        add_note(&mut s, 1, "best", Went::Well, "a");
+        s.click("helmet");
+        let folder = folder(&s);
+        let delete = s.texts.iter().find(|t| t.0.starts_with("Delete (")).unwrap().1.center();
+        s.click_at(delete);
+        assert!(s.find("Delete this run and its note?").is_some(), "{:?}", s.texts);
+        add_note(&mut s, 2, "best", Went::Well, "b");
+        assert!(s.find("Delete this run and its 2 notes?").is_some(), "{:?}", s.texts);
+        s.click("Delete");
+        assert!(!folder.exists() && s.app.noted.is_empty());
+    }
+
     /// Not a check: draws the window with a stored run, without opening it.
     /// `RUN=folder PICTURE=out.png HEIGHT=1150 CLICK="Careful;Show" cargo test draw_window -- --ignored`
     #[test]
@@ -2116,6 +2780,9 @@ mod tests {
             for events in [vec![Input::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![Input::PointerGone]] {
                 draw(&mut s, events);
             }
+        }
+        for _ in 0..20 {
+            draw(&mut s, vec![]); // lets a window that fades in finish
         }
         draw(&mut s, vec![]).save(var("PICTURE")).unwrap();
     }

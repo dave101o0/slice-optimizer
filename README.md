@@ -52,6 +52,7 @@ See [backlog.md](backlog.md) for what is open and [docs/design.md](docs/design.m
    problem, so read the note above the buttons first.
 7. **Save as new project** keeps the settings and the rotation shown, or **Slice to
    G-code** writes printable files. Check either in Orca's preview before printing.
+8. After printing, [note how it went](#note-how-a-print-went).
 
 Options are made for one plate at a time. Settings in an Orca project apply to every plate, so
 from a project saved with an option, print only the plate it was made for. For several plates,
@@ -155,6 +156,21 @@ be saved or sliced again later. They are in `%LOCALAPPDATA%\OrcaOptimizer\runs`,
 Each run says what it turned around. Those before 0.7 all used X and Y. Runs made before version 0.6 show the options that were made for all plates together. Those before 0.5 do not show the rotations tried. Those before 0.4 were not checked for how firmly parts stand, and before 0.3 not
 for parts printed over air. To check one, open it and choose **Test again** under **Plates**.
 
+## Note how a print went
+
+Open the run, select what you printed, pick its plate and press **Note a print...** beside the other buttons. That works
+for an option, a rotation and your current settings. Pick how it went: **Went well**, **Came loose from the bed**,
+**Printed, but with flaws** (such as rough undersides or supports that were hard to remove), or **Stopped or failed for
+another reason**. Add what you saw if you like. The same result can have several prints, and a note can be changed or
+removed later.
+
+- A result shows its notes above the buttons, and the list of past runs says which runs have any.
+- What came loose is marked **came loose when printed** wherever it is shown. It is marked on that plate of that run
+  only, not on other options that stand the same way.
+- The note is kept with what the app predicted for it: each part's hold and foot, and the warnings.
+- Notes don't change any score or option. They are collected to check the hold score against later.
+- Deleting a run deletes its notes too.
+
 ## Check scripts
 
 [scripts](scripts/README.md) holds the Python checks that Orca can run at each export, to
@@ -174,7 +190,12 @@ Only Windows with Snapmaker Orca 2.4.3 has been tested. For macOS or Linux, buil
 ## Build it
 
 Install Rust from https://rustup.rs. On Windows its installer also offers the Visual Studio
-build tools, which are needed. Then, in this folder:
+build tools, which are needed. They take administrator rights. Without them, use the GNU toolchain instead: start
+the installer as `rustup-init.exe --default-host x86_64-pc-windows-gnu`, and add MinGW-w64, which it also needs:
+
+    winget install BrechtSanders.WinLibs.POSIX.MSVCRT
+
+Open a new terminal afterwards. Then, in this folder:
 
     cargo test --release
     cargo build --release

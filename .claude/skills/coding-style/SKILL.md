@@ -33,7 +33,7 @@ A module may only use ones above it in this table, or to its left in the same ro
 | Blocks | `preview` `hold` | Compute. `preview` also stores its own files |
 | Measuring | `air` `gcode` | Turn G-code text into numbers |
 | The project | `project` `orient` `preset` | Read and write `.3mf` files, place parts, and hold what the user picked |
-| Running | `engine` `store` | Start the slicer, choose options, keep runs |
+| Running | `engine` `store` `notes` | Start the slicer, choose options, keep runs and how prints went |
 | Programs | `app` `main` | Show things and pass on clicks |
 
 Two cycles exist today, within one layer each: `project` and `orient`, and `engine` and `store`. They are in

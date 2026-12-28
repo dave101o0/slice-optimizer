@@ -71,6 +71,7 @@ Trying other presets takes a new run, rotations included.
 | `preview.rs` | Small 3D previews, drawn without a graphics card |
 | `engine.rs` | Runs the slicer and chooses the options |
 | `store.rs` | Past runs on disk |
+| `notes.rs` | How prints of a run went, as the user noted it |
 | `app.rs`, `main.rs` | The window and the command line |
 
 ## What an option costs
@@ -325,3 +326,20 @@ undersides slope gently, where layers show as wide steps. At Y 225° that is 32,
 Each run is a folder in `%LOCALAPPDATA%\OrcaOptimizer\runs` with a copy of the project, `run.json`, and a preview for
 every result, including every rotation tried. Options made later are added to the same run. If that is stopped or fails,
 its previews are removed and the run stays as it was. Runs from older versions still open and say what they weren't checked for.
+
+### How prints went
+
+The hold scale rests on one failed print, so the user can note how a print went, on any result that was sliced: how it
+ended (went well, came loose, printed with flaws, stopped or failed for another reason) and free text. Each note also keeps
+its date, the plate, the result's id and name, and what was predicted then: every part's hold, own foot and height, and the
+warnings. **Notes change no score, ranking or limit.** They are data for setting the scale later.
+
+- **They have their own file, `notes.json`, in the run's folder.** Options are made from a copy of the run taken when they
+  start, and that copy is written back over `run.json`. A note kept there, written meanwhile, would be lost. Only the window
+  writes `notes.json`, so neither can undo the other, and deleting the run deletes it.
+- A note is matched by plate and result id, because the current settings have the same id on every plate.
+- **A file that can't be read is never written over.** The window says so and takes no new notes for that run. A single entry
+  that can't be read, such as one from a newer version, is written back as it was.
+- A run can't be noted while it is still being tested: stopping the test removes its folder.
+- A result that came loose is marked wherever it is shown. It can still be the one selected first, since the notes don't
+  change any ranking.
