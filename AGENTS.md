@@ -76,8 +76,32 @@ rotations worth slicing.
 
 ## Subagents
 
-Start one only when the user asks. Use `reviewer`, not `general-purpose`. It reports, and the main agent checks each
-finding and makes the fixes.
+**Use them without being asked.** Hand over every piece of work that can be described on its own: a review, a search through many
+files, research, a measurement, a separate change. Start independent ones together. Do it yourself only when explaining it
+would take longer than doing it, or when it needs what only this conversation knows.
+
+**Say what is wrong and what done looks like.** A subagent knows nothing of the conversation, so each brief has:
+
+- **Problem:** what is wrong or unknown, for which print or file, and what is already known or ruled out.
+- **Outcome:** what must be true at the end, and the check that shows it. Not a list of steps.
+- **Limits:** the files it may change, and the rules below that apply. Say whether it may slice.
+- **Report:** what to send back, and that it has to say what it did not check.
+
+**Pick the model and the effort for each job**, and set both when starting it:
+
+| Job | Model | Effort |
+|---|---|---|
+| Find, list or count something | `haiku` | `low` |
+| Run checks or slices and collect the numbers, change docs, make a small clear change | `sonnet` | `medium` |
+| Review code or usability, write tests, make a change in one module | `sonnet` | `high` |
+| Anything that decides whether a print is safe, a bug with an unknown cause, a design choice | `opus` | `high` |
+
+If the result falls short, fix the brief or go one row down. Don't repeat the same request.
+
+- Use `reviewer` for reviews. After every change to what the app offers or warns about, have it reviewed.
+- Subagents report and the main agent answers for the result: check each finding yourself before acting on it.
+- Two agents never change the same file, and only one builds or slices at a time. The limit on slices counts for all of them together.
+- A subagent can't approve anything on the user's behalf, and doesn't start others.
 
 ## Rules
 
