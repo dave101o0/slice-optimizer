@@ -174,3 +174,15 @@ Git had no name or address set on this computer. The two commits use the no-repl
 > yes, commit and merge into main
 
 This answers whether to commit the last fixes and merge the branch once the last real run is clean.
+
+> open the new version when its done
+
+**Done**
+
+- The final version ran on `prints/200身-filament1.3mf`, around Z, one slice at a time: no errors in 4m19s. Balanced has the 0.2 mm gap, 5h47m, 100 swaps,
+  0 mm² over air. `200身.3mf` is unchanged.
+- The branch `support-gap-and-ironing` is merged into `main` and pushed.
+- The new version replaces `target/release/orca-optimizer.exe` and was opened. The version number is still 0.9.0. The one before it is kept next to it as
+  `orca-optimizer-old.exe`, because two windows of it were still open.
+
+**Open:** none of this has been printed. The next step is to print `prints/200身-plate1-snug-fast.gcode`.
